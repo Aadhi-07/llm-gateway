@@ -21,6 +21,7 @@ class ProviderError(Exception):
         error_type: str,
         retryable: bool,
         code: str | None = None,
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -28,6 +29,7 @@ class ProviderError(Exception):
         self.error_type = error_type
         self.retryable = retryable
         self.code = code
+        self.retry_after = retry_after
 
 
 class Provider(ABC):

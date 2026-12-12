@@ -19,6 +19,22 @@ _MID_STREAM_ERROR_JSON = json.dumps(
 )
 
 
+_NON_RETRYABLE_QUOTA_CODES = frozenset(
+    {"insufficient_quota", "credit_balance_exhausted"}
+)
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Parse numeric Retry-After header seconds if present and non-negative."""
+    if not value:
+        return None
+    try:
+        seconds = float(value.strip())
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
+
+
 def _extract_upstream_error(
     response: httpx.Response,
     default_message: str,
@@ -215,12 +231,14 @@ class GeminiProvider(Provider):
             message, error_type, code = _extract_upstream_error(
                 response, "Upstream rate limit exceeded"
             )
+            is_quota = code in _NON_RETRYABLE_QUOTA_CODES
             return ProviderError(
                 status_code=429,
                 message=message,
                 error_type=error_type or "rate_limit_error",
-                retryable=True,
+                retryable=not is_quota,
                 code=code or "rate_limit_exceeded",
+                retry_after=_parse_retry_after(response.headers.get("Retry-After")),
             )
 
         if 500 <= status < 600:

@@ -4,8 +4,9 @@ import uuid
 
 from fastapi.testclient import TestClient
 
-from app.main import app, get_provider
+from app.main import app, get_router
 from app.providers.base import Provider
+from app.router import Router
 from app.schemas import (
     ChatCompletionChoice,
     ChatCompletionRequest,
@@ -80,7 +81,9 @@ def test_health_returns_ok() -> None:
 
 
 def test_chat_completions_mock_openai_format() -> None:
-    app.dependency_overrides[get_provider] = lambda: FakeEchoProvider()
+    app.dependency_overrides[get_router] = lambda: Router(
+        providers={"fake-echo": FakeEchoProvider()}
+    )
     try:
         with TestClient(app) as client:
             payload = {

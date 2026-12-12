@@ -13,6 +13,7 @@ class Settings(BaseSettings):
 
     app_name: str = "llm-gateway"
     default_provider: str = "gemini"
+    provider_order: str = "gemini,ollama"
     default_model: str = "gemini-3.5-flash-lite"
     log_level: str = "INFO"
 
@@ -33,6 +34,19 @@ class Settings(BaseSettings):
     request_timeout_connect: float = Field(default=5.0, gt=0)
     request_timeout_read: float = Field(default=60.0, gt=0)
     ollama_request_timeout_read: float = Field(default=120.0, gt=0)
+
+    # Resilience settings (retries, circuit breaker, total request budget)
+    max_retries: int = Field(default=2, ge=0)
+    backoff_base_seconds: float = Field(default=0.5, gt=0)
+    backoff_max_seconds: float = Field(default=4.0, gt=0)
+    cb_failure_threshold: int = Field(default=3, ge=1)
+    cb_cooldown_seconds: float = Field(default=30.0, gt=0)
+    total_timeout_seconds: float = Field(default=90.0, gt=0)
+
+    @property
+    def provider_list(self) -> list[str]:
+        """Parse comma-separated PROVIDER_ORDER into normalized provider names."""
+        return [p.strip().lower() for p in self.provider_order.split(",") if p.strip()]
 
     @field_validator("gemini_api_key")
     @classmethod

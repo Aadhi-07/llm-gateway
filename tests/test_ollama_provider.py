@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from app.config import Settings
-from app.main import app
+from app.main import app, get_router
 from app.providers.base import ProviderError
 from app.providers.gemini_provider import GeminiProvider
 from app.providers.ollama import (
@@ -17,6 +17,7 @@ from app.providers.ollama import (
     to_ollama_request,
 )
 from app.providers.registry import build_provider_registry
+from app.router import Router
 from app.schemas import ChatCompletionRequest
 
 
@@ -59,11 +60,10 @@ async def _post_via_registry(
     stream: bool = False,
     model: str = "gemini-3.5-flash-lite",
 ) -> httpx.Response:
-    """Send POST /v1/chat/completions through the real registry + header routing."""
+    """Send POST /v1/chat/completions through Router + header pinning."""
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport) as upstream_client:
-        original_providers = getattr(app.state, "providers", None)
-        app.state.providers = {
+        providers = {
             "ollama": OllamaProvider(
                 client=upstream_client,
                 base_url="http://localhost:11434",
@@ -74,6 +74,12 @@ async def _post_via_registry(
                 api_key=Settings().gemini_api_key,
             ),
         }
+        router = Router(
+            providers=providers,
+            provider_order=["gemini", "ollama"],
+            max_retries=0,
+        )
+        app.dependency_overrides[get_router] = lambda: router
         headers = {}
         if provider_header is not None:
             headers["X-Gateway-Provider"] = provider_header
@@ -92,8 +98,7 @@ async def _post_via_registry(
                     },
                 )
         finally:
-            if original_providers is not None:
-                app.state.providers = original_providers
+            app.dependency_overrides.clear()
 
 
 def test_to_ollama_request_maps_fields_and_overrides_model() -> None:
@@ -248,17 +253,24 @@ async def test_ollama_streaming_ndjson_to_sse(
     assert "time_to_first_chunk_ms=" in caplog.text
 
 
-async def test_ollama_connection_refused_returns_502() -> None:
+async def test_ollama_connection_refused_maps_502_and_hides_url() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("Connection refused to http://localhost:11434/api/chat")
 
-    response = await _post_via_registry(handler, provider_header="ollama")
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = OllamaProvider(client=client)
+        with pytest.raises(ProviderError) as exc_info:
+            await provider.chat(ChatCompletionRequest(messages=[{"role": "user", "content": "Hi"}]))
 
-    assert response.status_code == 502
-    data = response.json()
-    assert data["error"]["type"] == "api_connection_error"
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.retryable is True
+    assert "localhost:11434" not in exc_info.value.message
+    assert "Connection refused" not in exc_info.value.message
+
+    response = await _post_via_registry(handler, provider_header="ollama")
+    assert response.status_code == 503
     assert "localhost:11434" not in response.text
-    assert "Connection refused" not in response.text
 
 
 async def test_ollama_timeout_and_404_error_mapping() -> None:
@@ -276,10 +288,15 @@ async def test_ollama_timeout_and_404_error_mapping() -> None:
     def not_found_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(404, json={"error": "model 'llama3.2:1b' not found"})
 
-    response = await _post_via_registry(not_found_handler, provider_header="ollama")
-    assert response.status_code == 502
-    assert response.json()["error"]["code"] == "upstream_model_not_found"
-    assert "llama3.2:1b" not in response.text
+    transport_404 = httpx.MockTransport(not_found_handler)
+    async with httpx.AsyncClient(transport=transport_404) as client:
+        provider = OllamaProvider(client=client)
+        with pytest.raises(ProviderError) as exc_404:
+            await provider.chat(ChatCompletionRequest(messages=[{"role": "user", "content": "Hi"}]))
+        assert exc_404.value.status_code == 502
+        assert exc_404.value.retryable is False
+        assert exc_404.value.code == "upstream_model_not_found"
+        assert "llama3.2:1b" not in exc_404.value.message
 
 
 def test_unknown_gateway_provider_header_returns_400() -> None:

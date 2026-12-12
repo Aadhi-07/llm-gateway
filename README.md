@@ -38,6 +38,14 @@ Not every LLM backend speaks OpenAI's JSON/SSE format. `OllamaProvider` (`app/pr
 
 > **Docker host networking note:** When running the gateway inside Docker while Ollama runs on the host, set `OLLAMA_BASE_URL=http://host.docker.internal:11434` and pass `--add-host=host.docker.internal:host-gateway` (or `extra_hosts: ["host.docker.internal:host-gateway"]` in `docker-compose.yml`).
 
+## Step 5: Resilience in the Router
+
+**Why each mechanism exists:**
+- **Retries with exponential backoff + jitter (`MAX_RETRIES`, `BACKOFF_BASE_SECONDS`, `BACKOFF_MAX_SECONDS`)**: Absorbs brief network blips, 5xx errors, and 429 rate limits (respecting `Retry-After`, capped at 5s) without thundering-herd retries, while skipping retries immediately on 400/401/403/404 and quota exhaustion (`insufficient_quota` / `credit_balance_exhausted`).
+- **Circuit breaker (`app/circuit_breaker.py`, `CB_FAILURE_THRESHOLD`, `CB_COOLDOWN_SECONDS`)**: Stops hammering a down provider after consecutive retryable failures (`CLOSED` → `OPEN`), then lets one probe request through after cooldown (`HALF_OPEN`) to recover automatically.
+- **Cross-provider fallback (`PROVIDER_ORDER`)**: Automatically fails over from `gemini` to `ollama` when the primary fails or its circuit is open (unless pinned with `X-Gateway-Provider`), returning `X-Gateway-Provider-Used` and `X-Gateway-Fallback` headers—or `503` if all providers fail.
+- **Total request timeout budget (`TOTAL_TIMEOUT_SECONDS`)**: Caps combined retries and fallbacks so a client never waits indefinitely.
+
 ### Configuration
 Copy `.env.example` to `.env` and set your `GEMINI_API_KEY`:
 ```bash

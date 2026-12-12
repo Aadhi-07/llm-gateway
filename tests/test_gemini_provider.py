@@ -11,9 +11,10 @@ from pydantic import SecretStr, ValidationError
 import pytest
 
 from app.config import Settings
-from app.main import app, get_provider
+from app.main import app, get_router
 from app.providers.base import Provider, ProviderError
 from app.providers.gemini_provider import GeminiProvider
+from app.router import Router
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 
 
@@ -115,7 +116,8 @@ async def _post_with_mock_upstream(
             client=upstream_client,
             api_key=SecretStr(api_key),
         )
-        app.dependency_overrides[get_provider] = lambda: provider
+        router = Router(providers={"gemini": provider}, max_retries=0)
+        app.dependency_overrides[get_router] = lambda: router
         try:
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
@@ -163,7 +165,10 @@ def test_lifespan_configures_shared_http_client_timeouts() -> None:
 
 def test_gateway_success_with_fake_provider(caplog: pytest.LogCaptureFixture) -> None:
     fake_response = ChatCompletionResponse.model_validate(_sample_chat_response())
-    app.dependency_overrides[get_provider] = lambda: _StubProvider(response=fake_response)
+    stub = _StubProvider(response=fake_response)
+    app.dependency_overrides[get_router] = lambda: Router(
+        providers={"stub-provider": stub}
+    )
 
     try:
         with caplog.at_level(logging.INFO, logger="llm_gateway"):
@@ -179,6 +184,8 @@ def test_gateway_success_with_fake_provider(caplog: pytest.LogCaptureFixture) ->
         app.dependency_overrides.clear()
 
     assert response.status_code == 200
+    assert response.headers["x-gateway-provider-used"] == "stub-provider"
+    assert response.headers["x-gateway-fallback"] == "false"
     body = response.json()
     assert body["id"] == "chatcmpl-test123"
     assert body["object"] == "chat.completion"
@@ -186,6 +193,7 @@ def test_gateway_success_with_fake_provider(caplog: pytest.LogCaptureFixture) ->
 
     # Verify safe request logging (provider, status, latency_ms; no message content)
     assert "provider=stub-provider" in caplog.text
+    assert "provider_used=stub-provider" in caplog.text
     assert "status=200" in caplog.text
     assert "latency_ms=" in caplog.text
     assert "Secret user prompt" not in caplog.text
@@ -244,7 +252,7 @@ async def test_streaming_success_emits_chunks_in_order_and_headers(
     assert "time_to_first_chunk_ms=" in caplog.text
 
 
-async def test_streaming_prestream_401_returns_json_502() -> None:
+async def test_streaming_prestream_401_raises_provider_error_and_hides_key() -> None:
     secret_key = "aq-secret-key-999"
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -253,18 +261,28 @@ async def test_streaming_prestream_401_returns_json_502() -> None:
             json={"error": {"message": f"Bad key {secret_key}"}},
         )
 
-    response = await _post_with_mock_upstream(handler, api_key=secret_key, stream=True)
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = GeminiProvider(client=client, api_key=SecretStr(secret_key))
+        with pytest.raises(ProviderError) as exc_info:
+            await anext(provider.stream_chat(_make_request(stream=True)))
 
-    assert response.status_code == 502
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.message == "Upstream authentication failed"
+    assert exc_info.value.retryable is False
+    assert secret_key not in exc_info.value.message
+
+    response = await _post_with_mock_upstream(handler, api_key=secret_key, stream=True)
+    assert response.status_code == 503
     assert response.headers["content-type"].startswith("application/json")
-    assert response.json()["error"]["message"] == "Upstream authentication failed"
     assert secret_key not in response.text
 
 
-async def test_streaming_prestream_429_returns_json_429() -> None:
+async def test_streaming_prestream_429_raises_provider_error() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             429,
+            headers={"Retry-After": "3"},
             json={
                 "error": {
                     "message": "Quota exceeded",
@@ -274,17 +292,15 @@ async def test_streaming_prestream_429_returns_json_429() -> None:
             },
         )
 
-    response = await _post_with_mock_upstream(handler, stream=True)
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = GeminiProvider(client=client, api_key=SecretStr("aq-test"))
+        with pytest.raises(ProviderError) as exc_info:
+            await anext(provider.stream_chat(_make_request(stream=True)))
 
-    assert response.status_code == 429
-    assert response.headers["content-type"].startswith("application/json")
-    assert response.json() == {
-        "error": {
-            "message": "Quota exceeded",
-            "type": "rate_limit_error",
-            "code": "rate_limit_exceeded",
-        }
-    }
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.retryable is True
+    assert exc_info.value.retry_after == 3.0
 
 
 async def test_streaming_midstream_failure_sends_error_chunk_and_done() -> None:
@@ -374,7 +390,9 @@ async def test_streaming_client_disconnect_closes_upstream_and_logs_request_id(
 
     async with httpx.AsyncClient(transport=transport) as upstream_client:
         provider = GeminiProvider(client=upstream_client, api_key=SecretStr("aq-test"))
-        app.dependency_overrides[get_provider] = lambda: provider
+        app.dependency_overrides[get_router] = lambda: Router(
+            providers={"gemini": provider}, max_retries=0
+        )
         try:
             with caplog.at_level(logging.INFO, logger="llm_gateway"):
                 await asyncio.wait_for(app(scope, receive, send), timeout=1.0)
@@ -436,19 +454,24 @@ async def test_gemini_provider_401_hides_upstream_message_and_key() -> None:
             json={"error": {"message": upstream_leak, "type": "invalid_request_error"}},
         )
 
-    response = await _post_with_mock_upstream(handler, api_key=secret_key)
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = GeminiProvider(client=client, api_key=SecretStr(secret_key))
+        with pytest.raises(ProviderError) as exc_info:
+            await provider.chat(_make_request())
 
-    assert response.status_code == 502
-    data = response.json()
-    assert data["error"]["message"] == "Upstream authentication failed"
-    assert secret_key not in response.text
-    assert upstream_leak not in response.text
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.message == "Upstream authentication failed"
+    assert exc_info.value.retryable is False
+    assert secret_key not in exc_info.value.message
+    assert upstream_leak not in exc_info.value.message
 
 
-async def test_gemini_provider_429_returns_429_openai_error() -> None:
+async def test_gemini_provider_429_maps_rate_limit_and_quota() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             429,
+            headers={"Retry-After": "2.5"},
             json={
                 "error": {
                     "message": "Rate limit reached for requests",
@@ -466,19 +489,32 @@ async def test_gemini_provider_429_returns_429_openai_error() -> None:
 
     assert exc_info.value.status_code == 429
     assert exc_info.value.retryable is True
+    assert exc_info.value.retry_after == 2.5
 
-    response = await _post_with_mock_upstream(handler)
-    assert response.status_code == 429
-    assert response.json() == {
-        "error": {
-            "message": "Rate limit reached for requests",
-            "type": "rate_limit_error",
-            "code": "rate_limit_exceeded",
-        }
-    }
+    def quota_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={
+                "error": {
+                    "message": "You exceeded your current quota",
+                    "type": "insufficient_quota",
+                    "code": "insufficient_quota",
+                }
+            },
+        )
+
+    transport_quota = httpx.MockTransport(quota_handler)
+    async with httpx.AsyncClient(transport=transport_quota) as client:
+        provider = GeminiProvider(client=client, api_key=SecretStr("aq-test"))
+        with pytest.raises(ProviderError) as quota_exc:
+            await provider.chat(_make_request())
+
+    assert quota_exc.value.status_code == 429
+    assert quota_exc.value.retryable is False
+    assert quota_exc.value.code == "insufficient_quota"
 
 
-async def test_gemini_provider_500_returns_502() -> None:
+async def test_gemini_provider_500_maps_to_502_retryable() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={"error": {"message": "Internal failure"}})
 
@@ -491,12 +527,8 @@ async def test_gemini_provider_500_returns_502() -> None:
     assert exc_info.value.status_code == 502
     assert exc_info.value.retryable is True
 
-    response = await _post_with_mock_upstream(handler)
-    assert response.status_code == 502
-    assert "error" in response.json()
 
-
-async def test_gemini_provider_timeout_returns_504() -> None:
+async def test_gemini_provider_timeout_maps_to_504_retryable() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("Timed out waiting for upstream")
 
@@ -508,10 +540,6 @@ async def test_gemini_provider_timeout_returns_504() -> None:
 
     assert exc_info.value.status_code == 504
     assert exc_info.value.retryable is True
-
-    response = await _post_with_mock_upstream(handler)
-    assert response.status_code == 504
-    assert response.json()["error"]["type"] == "timeout_error"
 
 
 async def test_gemini_provider_connection_error_returns_502() -> None:
@@ -541,15 +569,15 @@ async def test_gemini_provider_400_passes_upstream_message() -> None:
             },
         )
 
-    response = await _post_with_mock_upstream(handler)
-    assert response.status_code == 400
-    assert response.json() == {
-        "error": {
-            "message": "Invalid value for temperature",
-            "type": "invalid_request_error",
-            "code": "invalid_value",
-        }
-    }
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = GeminiProvider(client=client, api_key=SecretStr("aq-test"))
+        with pytest.raises(ProviderError) as exc_info:
+            await provider.chat(_make_request())
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.message == "Invalid value for temperature"
+    assert exc_info.value.retryable is False
 
 
 async def test_gemini_provider_list_wrapped_404_passes_upstream_message() -> None:
@@ -567,12 +595,13 @@ async def test_gemini_provider_list_wrapped_404_passes_upstream_message() -> Non
             ],
         )
 
-    response = await _post_with_mock_upstream(handler)
-    assert response.status_code == 404
-    assert response.json() == {
-        "error": {
-            "message": "models/gemini-3.5-flash-lite is not found",
-            "type": "NOT_FOUND",
-            "code": "404",
-        }
-    }
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = GeminiProvider(client=client, api_key=SecretStr("aq-test"))
+        with pytest.raises(ProviderError) as exc_info:
+            await provider.chat(_make_request())
+
+    assert exc_info.value.status_code == 404
+    assert exc_info.value.message == "models/gemini-3.5-flash-lite is not found"
+    assert exc_info.value.code == "404"
+    assert exc_info.value.retryable is False
