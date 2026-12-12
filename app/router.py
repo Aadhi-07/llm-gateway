@@ -11,6 +11,7 @@ import uuid
 import anyio
 
 from app.circuit_breaker import CircuitBreaker, CircuitState
+from app.logging_config import request_id_ctx
 from app.providers.base import Provider, ProviderError
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 
@@ -180,6 +181,13 @@ class Router:
                     "request_id=%s provider=%s attempt=0 error_type=circuit_open backoff_ms=0.00",
                     request_id,
                     provider_name,
+                    extra={
+                        "event": "provider_attempt",
+                        "provider": provider_name,
+                        "attempt": 0,
+                        "error_type": "circuit_open",
+                        "backoff_ms": 0.0,
+                    },
                 )
                 continue
 
@@ -210,6 +218,13 @@ class Router:
                         request_id,
                         provider_name,
                         attempt_num,
+                        extra={
+                            "event": "provider_attempt",
+                            "provider": provider_name,
+                            "attempt": attempt_num,
+                            "error_type": "none",
+                            "backoff_ms": 0.0,
+                        },
                     )
                     is_pinned = bool(pinned_provider and pinned_provider.strip())
                     meta = RouteMetadata(
@@ -234,6 +249,13 @@ class Router:
                         provider_name,
                         attempt_num,
                         exc.error_type,
+                        extra={
+                            "event": "provider_attempt",
+                            "provider": provider_name,
+                            "attempt": attempt_num,
+                            "error_type": exc.error_type,
+                            "backoff_ms": 0.0,
+                        },
                     )
                     if (deadline - self._clock()) <= 0:
                         timed_out = True
@@ -248,17 +270,32 @@ class Router:
                         provider_name,
                         attempt_num,
                         exc.error_type,
+                        extra={
+                            "event": "provider_attempt",
+                            "provider": provider_name,
+                            "attempt": attempt_num,
+                            "error_type": exc.error_type,
+                            "backoff_ms": 0.0,
+                        },
                     )
                     timed_out = True
                     break
 
+                backoff_ms = round(delay * 1000, 2)
                 logger.warning(
                     "request_id=%s provider=%s attempt=%d error_type=%s backoff_ms=%.2f",
                     request_id,
                     provider_name,
                     attempt_num,
                     exc.error_type,
-                    delay * 1000,
+                    backoff_ms,
+                    extra={
+                        "event": "provider_attempt",
+                        "provider": provider_name,
+                        "attempt": attempt_num,
+                        "error_type": exc.error_type,
+                        "backoff_ms": backoff_ms,
+                    },
                 )
                 await self._sleep(delay)
 
@@ -272,6 +309,7 @@ class Router:
                 error_type="timeout_error",
                 retryable=True,
                 code="total_timeout_exceeded",
+                attempts=total_attempts,
             )
 
         raise ProviderError(
@@ -280,6 +318,7 @@ class Router:
             error_type="api_error",
             retryable=True,
             code="all_providers_unavailable",
+            attempts=total_attempts,
         )
 
     async def route_chat(
@@ -290,7 +329,7 @@ class Router:
         request_id: str | None = None,
     ) -> tuple[ChatCompletionResponse, RouteMetadata]:
         """Route a non-streaming request and return both response and routing metadata."""
-        req_id = request_id or uuid.uuid4().hex[:12]
+        req_id = request_id or request_id_ctx.get() or str(uuid.uuid4())
 
         async def _attempt(provider: Provider, remaining: float) -> ChatCompletionResponse:
             return await asyncio.wait_for(provider.chat(request), timeout=remaining)
@@ -325,7 +364,7 @@ class Router:
         together. Any failure before the first chunk can still retry or fail
         over cleanly; any failure after must end with an SSE error + [DONE].
         """
-        req_id = request_id or uuid.uuid4().hex[:12]
+        req_id = request_id or request_id_ctx.get() or str(uuid.uuid4())
 
         async def _attempt(
             provider: Provider, remaining: float

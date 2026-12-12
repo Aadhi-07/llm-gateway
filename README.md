@@ -46,6 +46,25 @@ Not every LLM backend speaks OpenAI's JSON/SSE format. `OllamaProvider` (`app/pr
 - **Cross-provider fallback (`PROVIDER_ORDER`)**: Automatically fails over from `gemini` to `ollama` when the primary fails or its circuit is open (unless pinned with `X-Gateway-Provider`), returning `X-Gateway-Provider-Used` and `X-Gateway-Fallback` headers—or `503` if all providers fail.
 - **Total request timeout budget (`TOTAL_TIMEOUT_SECONDS`)**: Caps combined retries and fallbacks so a client never waits indefinitely.
 
+## Step 6: Structured JSON Logging & Request IDs
+
+**Why this exists:**
+Every log line is emitted as one JSON object with an automatic `request_id` (validated from `X-Request-ID` or generated as a UUID) and secret redaction, so any request can be traced end-to-end and later fed into usage/cost tracking.
+
+### How to Read the Logs (`jq`)
+1. **Find slow requests (`latency_ms > 2000`):**
+```bash
+jq 'select(.event == "request_completed" and .latency_ms > 2000)' gateway.log
+```
+2. **Find fallback requests:**
+```bash
+jq 'select(.event == "request_completed" and .fallback_used == true)' gateway.log
+```
+3. **Follow one `request_id` across all attempts, circuit transitions, and summary:**
+```bash
+jq 'select(.request_id == "YOUR_REQUEST_ID")' gateway.log
+```
+
 ### Configuration
 Copy `.env.example` to `.env` and set your `GEMINI_API_KEY`:
 ```bash

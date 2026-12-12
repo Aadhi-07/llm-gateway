@@ -54,6 +54,12 @@ class CircuitBreaker:
                 self.name,
                 self._state.value,
                 new_state.value,
+                extra={
+                    "event": "circuit_state_changed",
+                    "provider": self.name,
+                    "old_state": self._state.value,
+                    "new_state": new_state.value,
+                },
             )
             self._state = new_state
 

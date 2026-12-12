@@ -1,0 +1,6 @@
+{"timestamp": "2026-12-12T10:19:03.154536+00:00", "level": "INFO", "logger": "uvicorn.error", "message": "Started server process [22710]", "color_message": "Started server process [\u001b[36m%d\u001b[0m]"}
+{"timestamp": "2026-12-12T10:19:03.155843+00:00", "level": "INFO", "logger": "uvicorn.error", "message": "Waiting for application startup."}
+{"timestamp": "2026-12-12T10:19:03.239392+00:00", "level": "INFO", "logger": "uvicorn.error", "message": "Application startup complete."}
+{"timestamp": "2026-12-12T10:19:03.248392+00:00", "level": "ERROR", "logger": "uvicorn.error", "message": "[Errno 98] error while attempting to bind on address ('127.0.0.1', 8000): address already in use"}
+{"timestamp": "2026-12-12T10:19:03.248714+00:00", "level": "INFO", "logger": "uvicorn.error", "message": "Waiting for application shutdown."}
+{"timestamp": "2026-12-12T10:19:03.270116+00:00", "level": "INFO", "logger": "uvicorn.error", "message": "Application shutdown complete."}
