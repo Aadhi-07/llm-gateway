@@ -1,0 +1,23 @@
+# Secrets and local environment files must never be baked into the image
+.env
+.env.*
+!.env.example
+
+# Local virtualenvs, VCS, caches, and logs
+.venv
+.git
+.github
+__pycache__
+*.pyc
+*.pyo
+*.log
+.pytest_cache
+
+# Dev/test and deployment helper files not needed inside the app container
+tests
+scripts
+requirements-dev.txt
+Makefile
+Caddyfile
+docker-compose.yml
+README.md

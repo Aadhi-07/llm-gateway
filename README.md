@@ -81,3 +81,46 @@ cp .env.example .env
 .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python scripts/sdk_check.py --model gemini-3.5-flash-lite
 ```
+
+## Step 7: Deployment Files & CI
+
+**Why Caddy sits in front:**
+Caddy (`caddy:2` in `docker-compose.yml`) automatically obtains and renews Let's Encrypt HTTPS certificates for your `DOMAIN` (or uses a local CA when `DOMAIN=localhost`), enforces basic security headers, and isolates the FastAPI container from direct internet traffic. Setting `flush_interval -1` in `Caddyfile` is required so Caddy immediately flushes every SSE token chunk instead of buffering the stream.
+
+### Deploying to a VM
+1. **Install Docker & Compose** on the VM (Ubuntu/Debian example):
+   ```bash
+   curl -fsSL https://get.docker.com | sh
+   sudo usermod -aG docker "$USER"
+   ```
+2. **Clone the repository and configure `.env`:**
+   ```bash
+   git clone <your-repo-url> llm-gateway && cd llm-gateway
+   cp .env.example .env
+   ```
+   Edit `.env` and set:
+   - `DOMAIN=gateway.yourdomain.com`
+   - `GEMINI_API_KEY=<your-key>`
+   - `GATEWAY_API_KEY=<strong-random-shared-key>` (protects `/v1/*` from public quota abuse)
+   - `PROVIDER_ORDER=gemini` (if Ollama is not installed on the VM)
+3. **Configure DNS & firewall:** Point an `A` record for `DOMAIN` to the VM's public IP and open TCP ports `80` and `443` (keep port `8000` closed externally).
+4. **Start the stack:**
+   ```bash
+   docker compose up -d --build
+   ```
+5. **Run a smoke check:**
+   ```bash
+   BASE_URL=https://gateway.yourdomain.com GATEWAY_API_KEY=<your-key> make smoke
+   ```
+6. **View logs:**
+   ```bash
+   docker compose logs -f gateway
+   ```
+7. **Update to a new version:**
+   ```bash
+   git pull && docker compose up -d --build
+   ```
+8. **Rollback to the previous commit:**
+   ```bash
+   git checkout HEAD~1 && docker compose up -d --build
+   ```

@@ -28,7 +28,13 @@ USER appuser
 
 EXPOSE 8000
 
-# WHY 0.0.0.0 and single worker:
-# 0.0.0.0 listens on all container interfaces so Docker port-forwarding works.
-# A single async uvicorn worker keeps memory usage minimal on a ~3.5 GB host.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# WHY Python urllib in HEALTHCHECK:
+# python:3.12-slim has no curl installed; using stdlib keeps the image tiny.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+
+# WHY 0.0.0.0, single worker, and --proxy-headers:
+# 0.0.0.0 listens on all container interfaces; a single async worker keeps RAM
+# low on small VMs; --proxy-headers + --forwarded-allow-ips="*" trusts the
+# Caddy reverse proxy on the internal Docker network.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]

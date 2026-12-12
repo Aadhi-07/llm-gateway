@@ -9,6 +9,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 import httpx
 
+from app.auth import GatewayAuthMiddleware
 from app.config import settings
 from app.logging_config import (
     RequestIDMiddleware,
@@ -54,6 +55,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cb_cooldown_seconds=settings.cb_cooldown_seconds,
         total_timeout_seconds=settings.total_timeout_seconds,
     )
+    if settings.gateway_api_key is None:
+        logger.warning("GATEWAY_API_KEY is not set; /v1/* authentication is disabled")
     try:
         yield
     finally:
@@ -64,6 +67,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 # FastAPI is async-first (built on Starlette/ASGI) and uses Pydantic v2
 # natively, which makes it ideal for I/O-bound LLM proxying with low RAM usage.
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+app.add_middleware(GatewayAuthMiddleware)
 app.add_middleware(RequestIDMiddleware)
 
 

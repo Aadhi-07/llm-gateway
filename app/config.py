@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
+    # Optional shared bearer key protecting /v1/* endpoints when exposed publicly.
+    gateway_api_key: SecretStr | None = None
+
     # Local Ollama settings (runs on host; inside Docker use host.docker.internal)
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.2:1b"
@@ -47,6 +50,15 @@ class Settings(BaseSettings):
     def provider_list(self) -> list[str]:
         """Parse comma-separated PROVIDER_ORDER into normalized provider names."""
         return [p.strip().lower() for p in self.provider_order.split(",") if p.strip()]
+
+    @field_validator("gateway_api_key", mode="before")
+    @classmethod
+    def normalize_blank_gateway_key(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        if isinstance(value, SecretStr) and not value.get_secret_value().strip():
+            return None
+        return value
 
     @field_validator("gemini_api_key")
     @classmethod

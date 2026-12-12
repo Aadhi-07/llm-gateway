@@ -1,0 +1,18 @@
+# WHY Caddy sits in front:
+# Caddy handles automatic HTTPS (Let's Encrypt in production, local CA for
+# DOMAIN=localhost) and isolates the FastAPI container from direct internet traffic.
+{$DOMAIN:localhost} {
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# WHY flush_interval -1:
+	# Reverse proxies often buffer upstream responses; -1 disables buffering so
+	# SSE token chunks flush immediately to the client.
+	reverse_proxy gateway:8000 {
+		flush_interval -1
+	}
+}
