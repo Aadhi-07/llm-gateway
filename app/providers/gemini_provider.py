@@ -1,8 +1,22 @@
+from collections.abc import AsyncIterator
+import json
+from typing import Any
+
 import httpx
 from pydantic import SecretStr, ValidationError
 
 from app.providers.base import Provider, ProviderError
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
+
+_MID_STREAM_ERROR_JSON = json.dumps(
+    {
+        "error": {
+            "message": "stream interrupted",
+            "type": "upstream_error",
+            "code": "stream_interrupted",
+        }
+    }
+)
 
 
 def _extract_upstream_error(
@@ -66,36 +80,48 @@ class GeminiProvider(Provider):
         self._default_model = default_model
         self.name = name
 
-    async def chat(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
-        """Forward a non-streaming chat request upstream and map errors."""
+    def _build_payload(
+        self, request: ChatCompletionRequest, stream: bool
+    ) -> dict[str, Any]:
         payload = request.model_dump(exclude_none=True)
         model = (request.model or "").strip()
         payload["model"] = model if model else self._default_model
+        payload["stream"] = stream
+        return payload
 
-        url = f"{self._base_url}/chat/completions"
-        headers = {
+    def _build_headers(self) -> dict[str, str]:
+        return {
             "Authorization": f"Bearer {self._api_key.get_secret_value()}",
             "Content-Type": "application/json",
         }
 
-        try:
-            response = await self._client.post(url, json=payload, headers=headers)
-        except httpx.TimeoutException as exc:
-            raise ProviderError(
+    def _map_transport_error(self, exc: httpx.HTTPError) -> ProviderError:
+        if isinstance(exc, httpx.TimeoutException):
+            return ProviderError(
                 status_code=504,
                 message="Upstream request timed out",
                 error_type="timeout_error",
                 retryable=True,
                 code="upstream_timeout",
-            ) from exc
-        except httpx.RequestError as exc:
-            raise ProviderError(
-                status_code=502,
-                message="Upstream connection error",
-                error_type="api_connection_error",
-                retryable=True,
-                code="upstream_connection_error",
-            ) from exc
+            )
+        return ProviderError(
+            status_code=502,
+            message="Upstream connection error",
+            error_type="api_connection_error",
+            retryable=True,
+            code="upstream_connection_error",
+        )
+
+    async def chat(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+        """Forward a non-streaming chat request upstream and map errors."""
+        payload = self._build_payload(request, stream=False)
+        url = f"{self._base_url}/chat/completions"
+        headers = self._build_headers()
+
+        try:
+            response = await self._client.post(url, json=payload, headers=headers)
+        except httpx.HTTPError as exc:
+            raise self._map_transport_error(exc) from exc
 
         if response.status_code == 200:
             try:
@@ -110,6 +136,64 @@ class GeminiProvider(Provider):
                 ) from exc
 
         raise self._map_error_response(response)
+
+    async def stream_chat(self, request: ChatCompletionRequest) -> AsyncIterator[str]:
+        """Forward a streaming chat request and yield raw SSE lines as they arrive.
+
+        WHY check status before the first yield:
+        Once the first chunk is yielded, FastAPI sends HTTP 200 SSE headers and
+        cannot switch to a JSON error status. Raising ProviderError before
+        yielding lets pre-stream failures return normal OpenAI-style JSON errors.
+        """
+        payload = self._build_payload(request, stream=True)
+        url = f"{self._base_url}/chat/completions"
+        headers = self._build_headers()
+
+        started_streaming = False
+        sent_done = False
+
+        try:
+            async with self._client.stream(
+                "POST", url, json=payload, headers=headers
+            ) as response:
+                if response.status_code != 200:
+                    if response.status_code != 401:
+                        await response.aread()
+                    raise self._map_error_response(response)
+
+                async for line in response.aiter_lines():
+                    if not line or line.startswith(":") or not line.startswith("data:"):
+                        continue
+
+                    data = line[5:].lstrip()
+                    if data == "[DONE]":
+                        yield "data: [DONE]\n\n"
+                        sent_done = True
+                        break
+
+                    started_streaming = True
+                    yield f"data: {data}\n\n"
+
+            if not sent_done:
+                yield "data: [DONE]\n\n"
+        except ProviderError:
+            raise
+        except Exception as exc:
+            if not started_streaming:
+                if isinstance(exc, httpx.HTTPError):
+                    raise self._map_transport_error(exc) from exc
+                raise ProviderError(
+                    status_code=502,
+                    message="Upstream connection error",
+                    error_type="api_connection_error",
+                    retryable=True,
+                    code="upstream_connection_error",
+                ) from exc
+
+            # Mid-stream failure: headers are already sent, so emit one error
+            # SSE event and [DONE] without leaking upstream error details.
+            yield f"data: {_MID_STREAM_ERROR_JSON}\n\n"
+            yield "data: [DONE]\n\n"
 
     def _map_error_response(self, response: httpx.Response) -> ProviderError:
         """Convert non-200 upstream HTTP responses into normalized ProviderErrors."""

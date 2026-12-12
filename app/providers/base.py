@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 
@@ -43,4 +44,9 @@ class Provider(ABC):
     @abstractmethod
     async def chat(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
         """Send a non-streaming chat completion request and return OpenAI format."""
+        ...
+
+    @abstractmethod
+    def stream_chat(self, request: ChatCompletionRequest) -> AsyncIterator[str]:
+        """Stream raw SSE lines ('data: {...}\\n\\n') ending with 'data: [DONE]\\n\\n'."""
         ...

@@ -3,9 +3,11 @@ from contextlib import asynccontextmanager
 import logging
 import time
 from typing import Annotated
+import uuid
 
+import anyio
 from fastapi import Depends, FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 import httpx
 
 from app.config import settings
@@ -109,47 +111,112 @@ async def health() -> HealthResponse:
     return HealthResponse(status="ok", service=settings.app_name)
 
 
+async def _close_stream(stream_iter: AsyncIterator[str]) -> None:
+    """Close an upstream async iterator safely even inside a cancelled task."""
+    aclose = getattr(stream_iter, "aclose", None)
+    if aclose is not None:
+        with anyio.CancelScope(shield=True):
+            await aclose()
+
+
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
 async def chat_completions(
     request: ChatCompletionRequest,
+    http_request: Request,
     provider: Annotated[Provider, Depends(get_provider)],
-) -> ChatCompletionResponse:
-    """Forward non-streaming chat completion requests to the configured provider."""
+) -> ChatCompletionResponse | StreamingResponse:
+    """Forward non-streaming or SSE streaming chat completion requests."""
     start = time.perf_counter()
+    request_id = http_request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
 
-    if request.stream:
+    if not request.stream:
+        try:
+            response = await provider.chat(request)
+        except ProviderError as exc:
+            latency_ms = (time.perf_counter() - start) * 1000
+            logger.warning(
+                "request_id=%s provider=%s status=%d latency_ms=%.2f",
+                request_id,
+                provider.name,
+                exc.status_code,
+                latency_ms,
+            )
+            raise
+
         latency_ms = (time.perf_counter() - start) * 1000
-        logger.warning(
-            "provider=%s status=%d latency_ms=%.2f",
+        logger.info(
+            "request_id=%s provider=%s status=%d latency_ms=%.2f",
+            request_id,
             provider.name,
-            400,
+            200,
             latency_ms,
         )
-        raise ProviderError(
-            status_code=400,
-            message="streaming not implemented yet",
-            error_type="invalid_request_error",
-            retryable=False,
-            code="streaming_not_supported",
-        )
+        return response
 
+    # WHY prime the stream before returning StreamingResponse:
+    # Calling anext() runs the upstream HTTP POST and checks the status code
+    # before SSE headers are sent, so pre-stream errors (401, 429, 5xx) still
+    # return normal OpenAI-style JSON errors via ProviderError.
+    stream_iter = provider.stream_chat(request)
     try:
-        response = await provider.chat(request)
+        first_chunk: str | None = await anext(stream_iter)
+    except StopAsyncIteration:
+        first_chunk = None
     except ProviderError as exc:
+        await _close_stream(stream_iter)
         latency_ms = (time.perf_counter() - start) * 1000
         logger.warning(
-            "provider=%s status=%d latency_ms=%.2f",
+            "request_id=%s provider=%s status=%d latency_ms=%.2f",
+            request_id,
             provider.name,
             exc.status_code,
             latency_ms,
         )
         raise
 
-    latency_ms = (time.perf_counter() - start) * 1000
-    logger.info(
-        "provider=%s status=%d latency_ms=%.2f",
-        provider.name,
-        200,
-        latency_ms,
+    time_to_first_chunk_ms = (time.perf_counter() - start) * 1000
+
+    async def event_stream() -> AsyncIterator[str]:
+        completed = False
+        try:
+            if await http_request.is_disconnected():
+                return
+            if first_chunk is not None:
+                yield first_chunk
+            async for chunk in stream_iter:
+                if await http_request.is_disconnected():
+                    return
+                yield chunk
+            completed = True
+        finally:
+            await _close_stream(stream_iter)
+            latency_ms = (time.perf_counter() - start) * 1000
+            if completed:
+                logger.info(
+                    "request_id=%s provider=%s status=%d latency_ms=%.2f "
+                    "time_to_first_chunk_ms=%.2f",
+                    request_id,
+                    provider.name,
+                    200,
+                    latency_ms,
+                    time_to_first_chunk_ms,
+                )
+            else:
+                logger.info(
+                    "request_id=%s provider=%s status=%d latency_ms=%.2f "
+                    "time_to_first_chunk_ms=%.2f client_disconnected=true",
+                    request_id,
+                    provider.name,
+                    200,
+                    latency_ms,
+                    time_to_first_chunk_ms,
+                )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
-    return response

@@ -1,3 +1,4 @@
+from collections.abc import AsyncIterator
 import time
 import uuid
 
@@ -43,6 +44,10 @@ class FakeEchoProvider(Provider):
                 total_tokens=prompt_tokens + completion_tokens,
             ),
         )
+
+    async def stream_chat(self, request: ChatCompletionRequest) -> AsyncIterator[str]:
+        yield 'data: {"choices": [{"index": 0, "delta": {"content": "ok"}}]}\n\n'
+        yield "data: [DONE]\n\n"
 
 
 def test_root_returns_service_info() -> None:

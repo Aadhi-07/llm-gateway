@@ -1,6 +1,9 @@
-from collections.abc import Callable
+import asyncio
+from collections.abc import AsyncIterator, Callable
 import json
 import logging
+
+import anyio
 
 from fastapi.testclient import TestClient
 import httpx
@@ -63,10 +66,47 @@ class _StubProvider(Provider):
         assert self._response is not None
         return self._response
 
+    async def stream_chat(self, request: ChatCompletionRequest) -> AsyncIterator[str]:
+        if self._error is not None:
+            raise self._error
+        yield 'data: {"choices": [{"index": 0, "delta": {"content": "ok"}}]}\n\n'
+        yield "data: [DONE]\n\n"
+
+
+class _MockSSEStream(httpx.AsyncByteStream):
+    """Fake upstream SSE byte stream supporting mid-stream errors and close tracking."""
+
+    def __init__(
+        self,
+        chunks: list[bytes],
+        fail_after: int | None = None,
+        error: Exception | None = None,
+        on_close: Callable[[], None] | None = None,
+    ) -> None:
+        self._chunks = chunks
+        self._fail_after = fail_after
+        self._error = error
+        self._on_close = on_close
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for idx, chunk in enumerate(self._chunks):
+            if self._fail_after is not None and idx >= self._fail_after:
+                assert self._error is not None
+                raise self._error
+            yield chunk
+        if self._fail_after is not None and self._fail_after >= len(self._chunks):
+            assert self._error is not None
+            raise self._error
+
+    async def aclose(self) -> None:
+        if self._on_close is not None:
+            self._on_close()
+
 
 async def _post_with_mock_upstream(
     handler: Callable[[httpx.Request], httpx.Response],
     api_key: str = "aq-test-key",
+    stream: bool = False,
 ) -> httpx.Response:
     """Send POST /v1/chat/completions through the app using an httpx MockTransport."""
     transport = httpx.MockTransport(handler)
@@ -83,7 +123,10 @@ async def _post_with_mock_upstream(
             ) as api_client:
                 return await api_client.post(
                     "/v1/chat/completions",
-                    json={"messages": [{"role": "user", "content": "Hi"}]},
+                    json={
+                        "messages": [{"role": "user", "content": "Hi"}],
+                        "stream": stream,
+                    },
                 )
         finally:
             app.dependency_overrides.clear()
@@ -162,31 +205,185 @@ async def test_gateway_logs_gemini_provider_name(
     assert "status=200" in caplog.text
 
 
-def test_gateway_stream_true_returns_400() -> None:
-    app.dependency_overrides[get_provider] = lambda: _StubProvider(
-        response=ChatCompletionResponse.model_validate(_sample_chat_response())
-    )
-    try:
-        with TestClient(app) as client:
-            response = client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": "gemini-3.5-flash-lite",
-                    "messages": [{"role": "user", "content": "Hi"}],
-                    "stream": True,
-                },
-            )
-    finally:
-        app.dependency_overrides.clear()
+async def test_streaming_success_emits_chunks_in_order_and_headers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured: dict = {}
+    upstream_events = [
+        b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"Hello"}}]}\n\n',
+        b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":" world"}}]}\n\n',
+        b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"!"}}]}\n\n',
+        b"data: [DONE]\n\n",
+    ]
 
-    assert response.status_code == 400
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, stream=_MockSSEStream(upstream_events))
+
+    with caplog.at_level(logging.INFO, logger="llm_gateway"):
+        response = await _post_with_mock_upstream(handler, stream=True)
+
+    assert response.status_code == 200
+    assert captured["body"]["stream"] is True
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["x-accel-buffering"] == "no"
+
+    data_lines = [
+        line for line in response.text.splitlines() if line.startswith("data: ")
+    ]
+    assert data_lines == [
+        'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"Hello"}}]}',
+        'data: {"id":"c1","choices":[{"index":0,"delta":{"content":" world"}}]}',
+        'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"!"}}]}',
+        "data: [DONE]",
+    ]
+    assert "provider=gemini" in caplog.text
+    assert "status=200" in caplog.text
+    assert "latency_ms=" in caplog.text
+    assert "time_to_first_chunk_ms=" in caplog.text
+
+
+async def test_streaming_prestream_401_returns_json_502() -> None:
+    secret_key = "aq-secret-key-999"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"error": {"message": f"Bad key {secret_key}"}},
+        )
+
+    response = await _post_with_mock_upstream(handler, api_key=secret_key, stream=True)
+
+    assert response.status_code == 502
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["error"]["message"] == "Upstream authentication failed"
+    assert secret_key not in response.text
+
+
+async def test_streaming_prestream_429_returns_json_429() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={
+                "error": {
+                    "message": "Quota exceeded",
+                    "type": "rate_limit_error",
+                    "code": "rate_limit_exceeded",
+                }
+            },
+        )
+
+    response = await _post_with_mock_upstream(handler, stream=True)
+
+    assert response.status_code == 429
+    assert response.headers["content-type"].startswith("application/json")
     assert response.json() == {
         "error": {
-            "message": "streaming not implemented yet",
-            "type": "invalid_request_error",
-            "code": "streaming_not_supported",
+            "message": "Quota exceeded",
+            "type": "rate_limit_error",
+            "code": "rate_limit_exceeded",
         }
     }
+
+
+async def test_streaming_midstream_failure_sends_error_chunk_and_done() -> None:
+    upstream_events = [
+        b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"Part 1"}}]}\n\n',
+        b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"Part 2"}}]}\n\n',
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_MockSSEStream(
+                upstream_events,
+                fail_after=1,
+                error=httpx.ReadError("upstream secret socket detail"),
+            ),
+        )
+
+    response = await _post_with_mock_upstream(handler, stream=True)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    data_lines = [
+        line for line in response.text.splitlines() if line.startswith("data: ")
+    ]
+    assert data_lines == [
+        'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"Part 1"}}]}',
+        'data: {"error": {"message": "stream interrupted", "type": "upstream_error", "code": "stream_interrupted"}}',
+        "data: [DONE]",
+    ]
+    assert "upstream secret socket detail" not in response.text
+
+
+async def test_streaming_client_disconnect_closes_upstream_and_logs_request_id(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    closed = False
+    first_chunk_sent = anyio.Event()
+
+    class _SlowSSEStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"chunk1"}}]}\n\n'
+            await anyio.sleep(5)
+            yield b"data: [DONE]\n\n"
+
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed = True
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=_SlowSSEStream())
+    )
+    body_bytes = json.dumps(
+        {"messages": [{"role": "user", "content": "Hi"}], "stream": True}
+    ).encode()
+    received_body = False
+
+    async def receive() -> dict:
+        nonlocal received_body
+        if not received_body:
+            received_body = True
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
+        await first_chunk_sent.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict) -> None:
+        if message["type"] == "http.response.body" and message.get("body"):
+            first_chunk_sent.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"x-request-id", b"req-disconnect-1"),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8000),
+        "state": {},
+    }
+
+    async with httpx.AsyncClient(transport=transport) as upstream_client:
+        provider = GeminiProvider(client=upstream_client, api_key=SecretStr("aq-test"))
+        app.dependency_overrides[get_provider] = lambda: provider
+        try:
+            with caplog.at_level(logging.INFO, logger="llm_gateway"):
+                await asyncio.wait_for(app(scope, receive, send), timeout=1.0)
+        finally:
+            app.dependency_overrides.clear()
+
+    assert closed is True
+    assert "request_id=req-disconnect-1" in caplog.text
+    assert "client_disconnected=true" in caplog.text
 
 
 async def test_gemini_provider_forwards_fields_and_default_model() -> None:
