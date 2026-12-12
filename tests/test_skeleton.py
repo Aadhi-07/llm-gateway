@@ -21,7 +21,7 @@ class FakeEchoProvider(Provider):
 
     async def chat(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
         last_user_message = request.messages[-1].content
-        model = request.model or "gpt-4o-mini"
+        model = request.model or "gemini-3.5-flash-lite"
         reply_text = f"[mock] Echo from {model}: {last_user_message}"
         prompt_tokens = sum(len(m.content.split()) for m in request.messages)
         completion_tokens = len(reply_text.split())
@@ -45,6 +45,25 @@ class FakeEchoProvider(Provider):
         )
 
 
+def test_root_returns_service_info() -> None:
+    with TestClient(app) as client:
+        response = client.get("/")
+    assert response.status_code == 200
+    assert response.json() == {
+        "service": "llm-gateway",
+        "status": "ok",
+        "docs": "/docs",
+        "health": "/health",
+    }
+
+
+def test_favicon_returns_no_content() -> None:
+    with TestClient(app) as client:
+        response = client.get("/favicon.ico")
+    assert response.status_code == 204
+    assert response.content == b""
+
+
 def test_health_returns_ok() -> None:
     with TestClient(app) as client:
         response = client.get("/health")
@@ -60,7 +79,7 @@ def test_chat_completions_mock_openai_format() -> None:
     try:
         with TestClient(app) as client:
             payload = {
-                "model": "gpt-4o-mini",
+                "model": "gemini-3.5-flash-lite",
                 "messages": [
                     {"role": "system", "content": "You are helpful."},
                     {"role": "user", "content": "Hello gateway!"},
@@ -76,7 +95,7 @@ def test_chat_completions_mock_openai_format() -> None:
     assert data["id"].startswith("chatcmpl-")
     assert data["object"] == "chat.completion"
     assert isinstance(data["created"], int)
-    assert data["model"] == "gpt-4o-mini"
+    assert data["model"] == "gemini-3.5-flash-lite"
 
     assert len(data["choices"]) == 1
     choice = data["choices"][0]
@@ -95,6 +114,6 @@ def test_chat_completions_rejects_empty_messages() -> None:
     with TestClient(app) as client:
         response = client.post(
             "/v1/chat/completions",
-            json={"model": "gpt-4o-mini", "messages": []},
+            json={"model": "gemini-3.5-flash-lite", "messages": []},
         )
     assert response.status_code == 422

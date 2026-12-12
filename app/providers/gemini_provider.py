@@ -5,21 +5,25 @@ from app.providers.base import Provider, ProviderError
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 
 
-def _extract_openai_error(
+def _extract_upstream_error(
     response: httpx.Response,
     default_message: str,
 ) -> tuple[str, str | None, str | None]:
-    """Safely extract (message, error_type, code) from an OpenAI error body."""
+    """Safely extract (message, error_type, code) from an OpenAI-style error body."""
     try:
         data = response.json()
     except ValueError:
         text = response.text.strip()
         return (text or default_message, None, None)
 
+    # Some OpenAI-compatible backends (e.g. Gemini REST) wrap errors in a list.
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        data = data[0]
+
     if isinstance(data, dict) and isinstance(data.get("error"), dict):
         err = data["error"]
         message = str(err.get("message") or default_message)
-        error_type = err.get("type")
+        error_type = err.get("type") or err.get("status")
         code = err.get("code")
         return (
             message,
@@ -27,33 +31,43 @@ def _extract_openai_error(
             str(code) if code is not None else None,
         )
 
-    return (default_message, None, None)
+    text = response.text.strip()
+    return (text[:300] if text else default_message, None, None)
 
 
-class OpenAIProvider(Provider):
-    """Direct httpx client for OpenAI's /v1/chat/completions endpoint.
+class GeminiProvider(Provider):
+    """Direct httpx client for Gemini's OpenAI-compatible chat endpoint.
 
-    WHY httpx directly instead of the openai SDK:
+    WHY this class stays generic:
+    Even though it defaults to Google Gemini's OpenAI-compatible endpoint,
+    it only relies on the standard OpenAI `/chat/completions` HTTP contract.
+    Adding OpenAI, Groq, or another OpenAI-compatible backend later only
+    requires creating another instance with different settings (`base_url`,
+    `api_key`, `default_model`, `name`).
+
+    WHY httpx directly instead of an SDK:
     Calling the REST API with httpx keeps the exact HTTP request, headers,
     timeouts, and error mapping explicit and easy to inspect while learning.
     """
 
-    name: str = "openai"
+    name: str = "gemini"
 
     def __init__(
         self,
         client: httpx.AsyncClient,
         api_key: SecretStr,
-        base_url: str = "https://api.openai.com/v1",
-        default_model: str = "gpt-4o-mini",
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/",
+        default_model: str = "gemini-3.5-flash-lite",
+        name: str = "gemini",
     ) -> None:
         self._client = client
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
         self._default_model = default_model
+        self.name = name
 
     async def chat(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
-        """Forward a non-streaming chat request to OpenAI and map errors."""
+        """Forward a non-streaming chat request upstream and map errors."""
         payload = request.model_dump(exclude_none=True)
         model = (request.model or "").strip()
         payload["model"] = model if model else self._default_model
@@ -98,12 +112,12 @@ class OpenAIProvider(Provider):
         raise self._map_error_response(response)
 
     def _map_error_response(self, response: httpx.Response) -> ProviderError:
-        """Convert non-200 OpenAI HTTP responses into normalized ProviderErrors."""
+        """Convert non-200 upstream HTTP responses into normalized ProviderErrors."""
         status = response.status_code
 
         # WHY hide upstream 401 details:
-        # OpenAI's 401 body includes partial API key text. Replacing it with a
-        # generic 502 prevents leaking credentials or upstream auth details.
+        # Upstream 401 bodies can include partial API key text. Replacing them
+        # with a generic 502 prevents leaking credentials or auth details.
         if status == 401:
             return ProviderError(
                 status_code=502,
@@ -114,7 +128,7 @@ class OpenAIProvider(Provider):
             )
 
         if status == 429:
-            message, error_type, code = _extract_openai_error(
+            message, error_type, code = _extract_upstream_error(
                 response, "Upstream rate limit exceeded"
             )
             return ProviderError(
@@ -135,7 +149,7 @@ class OpenAIProvider(Provider):
             )
 
         if status == 400:
-            message, error_type, code = _extract_openai_error(
+            message, error_type, code = _extract_upstream_error(
                 response, "Bad request to upstream provider"
             )
             return ProviderError(
@@ -146,7 +160,7 @@ class OpenAIProvider(Provider):
                 code=code or "invalid_request_error",
             )
 
-        message, error_type, code = _extract_openai_error(
+        message, error_type, code = _extract_upstream_error(
             response, f"Upstream request failed with status {status}"
         )
         return ProviderError(

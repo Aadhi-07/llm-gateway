@@ -5,12 +5,12 @@ import time
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 import httpx
 
 from app.config import settings
 from app.providers.base import Provider, ProviderError
-from app.providers.openai_provider import OpenAIProvider
+from app.providers.gemini_provider import GeminiProvider
 from app.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -74,12 +74,33 @@ def get_provider(request: Request) -> Provider:
     Injecting the provider through Depends() lets tests swap in a fake
     provider via app.dependency_overrides without real network calls.
     """
-    return OpenAIProvider(
+    return GeminiProvider(
         client=request.app.state.http_client,
-        api_key=settings.openai_api_key,
-        base_url=settings.openai_base_url,
+        api_key=settings.gemini_api_key,
+        base_url=settings.gemini_base_url,
         default_model=settings.default_model,
     )
+
+
+@app.get("/")
+async def root() -> dict[str, str]:
+    # WHY GET /:
+    # Provides a friendly landing response with links to docs and health
+    # when someone opens the gateway URL in a browser instead of a 404.
+    return {
+        "service": "llm-gateway",
+        "status": "ok",
+        "docs": "/docs",
+        "health": "/health",
+    }
+
+
+@app.get("/favicon.ico", status_code=204, include_in_schema=False)
+async def favicon() -> Response:
+    # WHY GET /favicon.ico:
+    # Browsers automatically request /favicon.ico; returning 204 No Content
+    # avoids noisy 404 log entries without shipping an icon file.
+    return Response(status_code=204)
 
 
 @app.get("/health", response_model=HealthResponse)

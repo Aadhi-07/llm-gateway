@@ -12,14 +12,14 @@ class Settings(BaseSettings):
     """
 
     app_name: str = "llm-gateway"
-    default_model: str = "gpt-4o-mini"
+    default_model: str = "gemini-3.5-flash-lite"
     log_level: str = "INFO"
 
     # WHY SecretStr:
     # SecretStr masks the API key as '**********' in repr(), logs, and
     # tracebacks so credentials are never accidentally leaked.
-    openai_api_key: SecretStr
-    openai_base_url: str = "https://api.openai.com/v1"
+    gemini_api_key: SecretStr
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
     # WHY separate connect vs read timeouts:
     # A dead host should fail fast (5s connect), while a real LLM generating a
@@ -27,11 +27,11 @@ class Settings(BaseSettings):
     request_timeout_connect: float = Field(default=5.0, gt=0)
     request_timeout_read: float = Field(default=60.0, gt=0)
 
-    @field_validator("openai_api_key")
+    @field_validator("gemini_api_key")
     @classmethod
-    def validate_openai_api_key(cls, value: SecretStr) -> SecretStr:
+    def validate_gemini_api_key(cls, value: SecretStr) -> SecretStr:
         if not value.get_secret_value().strip():
-            raise ValueError("OPENAI_API_KEY must not be empty")
+            raise ValueError("GEMINI_API_KEY must not be empty")
         return value
 
     # Load from a local .env file if present (ignored in git).
