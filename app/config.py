@@ -1,3 +1,4 @@
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +14,25 @@ class Settings(BaseSettings):
     app_name: str = "llm-gateway"
     default_model: str = "gpt-4o-mini"
     log_level: str = "INFO"
+
+    # WHY SecretStr:
+    # SecretStr masks the API key as '**********' in repr(), logs, and
+    # tracebacks so credentials are never accidentally leaked.
+    openai_api_key: SecretStr
+    openai_base_url: str = "https://api.openai.com/v1"
+
+    # WHY separate connect vs read timeouts:
+    # A dead host should fail fast (5s connect), while a real LLM generating a
+    # long reply needs time before sending the response body (60s read).
+    request_timeout_connect: float = Field(default=5.0, gt=0)
+    request_timeout_read: float = Field(default=60.0, gt=0)
+
+    @field_validator("openai_api_key")
+    @classmethod
+    def validate_openai_api_key(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().strip():
+            raise ValueError("OPENAI_API_KEY must not be empty")
+        return value
 
     # Load from a local .env file if present (ignored in git).
     # Real environment variables always take precedence over .env.

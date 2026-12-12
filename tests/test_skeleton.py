@@ -1,12 +1,53 @@
+import time
+import uuid
+
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import app, get_provider
+from app.providers.base import Provider
+from app.schemas import (
+    ChatCompletionChoice,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ChatMessage,
+    ChatUsage,
+)
 
-client = TestClient(app)
+
+class FakeEchoProvider(Provider):
+    """Fake provider used in skeleton tests so no real HTTP calls happen."""
+
+    name = "fake-echo"
+
+    async def chat(self, request: ChatCompletionRequest) -> ChatCompletionResponse:
+        last_user_message = request.messages[-1].content
+        model = request.model or "gpt-4o-mini"
+        reply_text = f"[mock] Echo from {model}: {last_user_message}"
+        prompt_tokens = sum(len(m.content.split()) for m in request.messages)
+        completion_tokens = len(reply_text.split())
+        return ChatCompletionResponse(
+            id=f"chatcmpl-{uuid.uuid4().hex[:24]}",
+            object="chat.completion",
+            created=int(time.time()),
+            model=model,
+            choices=[
+                ChatCompletionChoice(
+                    index=0,
+                    message=ChatMessage(role="assistant", content=reply_text),
+                    finish_reason="stop",
+                )
+            ],
+            usage=ChatUsage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=prompt_tokens + completion_tokens,
+            ),
+        )
 
 
 def test_health_returns_ok() -> None:
-    response = client.get("/health")
+    with TestClient(app) as client:
+        response = client.get("/health")
     assert response.status_code == 200
     assert response.json() == {
         "status": "ok",
@@ -15,15 +56,20 @@ def test_health_returns_ok() -> None:
 
 
 def test_chat_completions_mock_openai_format() -> None:
-    payload = {
-        "model": "gpt-4o-mini",
-        "messages": [
-            {"role": "system", "content": "You are helpful."},
-            {"role": "user", "content": "Hello gateway!"},
-        ],
-    }
+    app.dependency_overrides[get_provider] = lambda: FakeEchoProvider()
+    try:
+        with TestClient(app) as client:
+            payload = {
+                "model": "gpt-4o-mini",
+                "messages": [
+                    {"role": "system", "content": "You are helpful."},
+                    {"role": "user", "content": "Hello gateway!"},
+                ],
+            }
+            response = client.post("/v1/chat/completions", json=payload)
+    finally:
+        app.dependency_overrides.clear()
 
-    response = client.post("/v1/chat/completions", json=payload)
     assert response.status_code == 200
 
     data = response.json()
@@ -46,8 +92,9 @@ def test_chat_completions_mock_openai_format() -> None:
 
 
 def test_chat_completions_rejects_empty_messages() -> None:
-    response = client.post(
-        "/v1/chat/completions",
-        json={"model": "gpt-4o-mini", "messages": []},
-    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "gpt-4o-mini", "messages": []},
+        )
     assert response.status_code == 422

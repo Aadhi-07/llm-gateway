@@ -1,22 +1,85 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+import logging
 import time
-import uuid
+from typing import Annotated
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
+import httpx
 
 from app.config import settings
+from app.providers.base import Provider, ProviderError
+from app.providers.openai_provider import OpenAIProvider
 from app.schemas import (
-    ChatCompletionChoice,
     ChatCompletionRequest,
     ChatCompletionResponse,
-    ChatMessage,
-    ChatUsage,
     HealthResponse,
 )
+
+logging.basicConfig(
+    level=getattr(logging, settings.log_level.upper(), logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+logger = logging.getLogger("llm_gateway")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Create one shared AsyncClient on startup and close it on shutdown.
+
+    WHY reuse one AsyncClient:
+    Sharing a single client across requests pools TCP/TLS connections for lower
+    latency and avoids exhausting sockets under load.
+    """
+    timeout = httpx.Timeout(
+        timeout=settings.request_timeout_read,
+        connect=settings.request_timeout_connect,
+    )
+    http_client = httpx.AsyncClient(timeout=timeout)
+    app.state.http_client = http_client
+    try:
+        yield
+    finally:
+        await http_client.aclose()
+
 
 # WHY FastAPI:
 # FastAPI is async-first (built on Starlette/ASGI) and uses Pydantic v2
 # natively, which makes it ideal for I/O-bound LLM proxying with low RAM usage.
-app = FastAPI(title=settings.app_name, version="0.1.0")
+app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+
+
+@app.exception_handler(ProviderError)
+async def provider_error_handler(
+    request: Request, exc: ProviderError
+) -> JSONResponse:
+    """Return OpenAI-style error JSON whenever a ProviderError is raised."""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": {
+                "message": exc.message,
+                "type": exc.error_type,
+                "code": exc.code,
+            }
+        },
+    )
+
+
+def get_provider(request: Request) -> Provider:
+    """Resolve the active LLM provider for a request.
+
+    WHY FastAPI Depends():
+    Injecting the provider through Depends() lets tests swap in a fake
+    provider via app.dependency_overrides without real network calls.
+    """
+    return OpenAIProvider(
+        client=request.app.state.http_client,
+        api_key=settings.openai_api_key,
+        base_url=settings.openai_base_url,
+        default_model=settings.default_model,
+    )
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -26,36 +89,46 @@ async def health() -> HealthResponse:
 
 
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
-async def chat_completions(request: ChatCompletionRequest) -> ChatCompletionResponse:
-    """OpenAI-compatible chat completions endpoint (Stage 1 Step 1 mock).
+async def chat_completions(
+    request: ChatCompletionRequest,
+    provider: Annotated[Provider, Depends(get_provider)],
+) -> ChatCompletionResponse:
+    """Forward non-streaming chat completion requests to the configured provider."""
+    start = time.perf_counter()
 
-    WHY start with a mock response:
-    Verifying the HTTP contract, routing, and schemas first lets us test
-    the full request/response cycle and Docker build before adding external
-    network calls.
-    """
-    last_user_message = request.messages[-1].content
-    reply_text = f"[mock] Echo from {request.model}: {last_user_message}"
+    if request.stream:
+        latency_ms = (time.perf_counter() - start) * 1000
+        logger.warning(
+            "provider=%s status=%d latency_ms=%.2f",
+            provider.name,
+            400,
+            latency_ms,
+        )
+        raise ProviderError(
+            status_code=400,
+            message="streaming not implemented yet",
+            error_type="invalid_request_error",
+            retryable=False,
+            code="streaming_not_supported",
+        )
 
-    # Simple approximate token counts for the mock response.
-    prompt_tokens = sum(len(m.content.split()) for m in request.messages)
-    completion_tokens = len(reply_text.split())
+    try:
+        response = await provider.chat(request)
+    except ProviderError as exc:
+        latency_ms = (time.perf_counter() - start) * 1000
+        logger.warning(
+            "provider=%s status=%d latency_ms=%.2f",
+            provider.name,
+            exc.status_code,
+            latency_ms,
+        )
+        raise
 
-    return ChatCompletionResponse(
-        id=f"chatcmpl-{uuid.uuid4().hex[:24]}",
-        object="chat.completion",
-        created=int(time.time()),
-        model=request.model,
-        choices=[
-            ChatCompletionChoice(
-                index=0,
-                message=ChatMessage(role="assistant", content=reply_text),
-                finish_reason="stop",
-            )
-        ],
-        usage=ChatUsage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
-        ),
+    latency_ms = (time.perf_counter() - start) * 1000
+    logger.info(
+        "provider=%s status=%d latency_ms=%.2f",
+        provider.name,
+        200,
+        latency_ms,
     )
+    return response
