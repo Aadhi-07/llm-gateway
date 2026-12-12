@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     """
 
     app_name: str = "llm-gateway"
+    default_provider: str = "gemini"
     default_model: str = "gemini-3.5-flash-lite"
     log_level: str = "INFO"
 
@@ -21,11 +22,17 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
+    # Local Ollama settings (runs on host; inside Docker use host.docker.internal)
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "llama3.2:1b"
+
     # WHY separate connect vs read timeouts:
     # A dead host should fail fast (5s connect), while a real LLM generating a
-    # long reply needs time before sending the response body (60s read).
+    # long reply needs time before sending the response body (60s read, or 120s
+    # for slower local CPU inference on Ollama).
     request_timeout_connect: float = Field(default=5.0, gt=0)
     request_timeout_read: float = Field(default=60.0, gt=0)
+    ollama_request_timeout_read: float = Field(default=120.0, gt=0)
 
     @field_validator("gemini_api_key")
     @classmethod

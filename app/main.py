@@ -12,7 +12,7 @@ import httpx
 
 from app.config import settings
 from app.providers.base import Provider, ProviderError
-from app.providers.gemini_provider import GeminiProvider
+from app.providers.registry import build_provider_registry
 from app.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -40,6 +40,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     http_client = httpx.AsyncClient(timeout=timeout)
     app.state.http_client = http_client
+    app.state.providers = build_provider_registry(http_client, settings)
     try:
         yield
     finally:
@@ -70,18 +71,26 @@ async def provider_error_handler(
 
 
 def get_provider(request: Request) -> Provider:
-    """Resolve the active LLM provider for a request.
+    """Resolve the active LLM provider from X-Gateway-Provider or DEFAULT_PROVIDER.
 
     WHY FastAPI Depends():
-    Injecting the provider through Depends() lets tests swap in a fake
-    provider via app.dependency_overrides without real network calls.
+    Reading the header and registry inside Depends() keeps routing out of
+    the endpoint and lets tests swap providers via app.dependency_overrides.
     """
-    return GeminiProvider(
-        client=request.app.state.http_client,
-        api_key=settings.gemini_api_key,
-        base_url=settings.gemini_base_url,
-        default_model=settings.default_model,
-    )
+    header_provider = (request.headers.get("X-Gateway-Provider") or "").strip().lower()
+    requested = header_provider or settings.default_provider.strip().lower()
+    registry: dict[str, Provider] = request.app.state.providers
+    provider = registry.get(requested)
+    if provider is None:
+        logger.warning("provider=%s status=400 code=unknown_provider", requested)
+        raise ProviderError(
+            status_code=400,
+            message=f"Unknown provider: {requested}",
+            error_type="invalid_request_error",
+            retryable=False,
+            code="unknown_provider",
+        )
+    return provider
 
 
 @app.get("/")
