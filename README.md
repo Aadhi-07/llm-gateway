@@ -124,3 +124,43 @@ Caddy (`caddy:2` in `docker-compose.yml`) automatically obtains and renews Let's
    ```bash
    git checkout HEAD~1 && docker compose up -d --build
    ```
+
+### InstaBox deploy
+
+InstaBox publishes a container port as its own HTTPS URL, so Caddy is not needed. `docker-compose.instabox.yml` runs only the `gateway` service on port `8000` and sets `REQUIRE_GATEWAY_API_KEY=true` so the app refuses to start without authentication.
+
+1. **Clone the repository:**
+   ```bash
+   git clone <your-repo-url> llm-gateway && cd llm-gateway
+   ```
+2. **Create `.env`:**
+   ```bash
+   cp .env.example .env
+   ```
+   Edit `.env` and set:
+   - `GEMINI_API_KEY=<your-gemini-api-key>`
+   - `GATEWAY_API_KEY=<strong-random-shared-key>` (required; startup fails if unset or blank)
+   - `PROVIDER_ORDER=gemini` (no Ollama on the InstaBox machine)
+3. **Build and start the gateway:**
+   ```bash
+   docker compose -f docker-compose.instabox.yml up -d --build
+   ```
+4. **Publish port `8000`** in InstaBox to expose the container as an HTTPS URL (referred to below as `https://<your-instabox-url>`).
+5. **Test `/health`:**
+   ```bash
+   curl -fsS https://<your-instabox-url>/health
+   ```
+6. **Test a chat call with the gateway key:**
+   ```bash
+   curl -fsS https://<your-instabox-url>/v1/chat/completions \
+     -H "Content-Type: application/json" \
+     -H "Authorization: Bearer <your-gateway-key>" \
+     -d '{"model":"gemini-3.5-flash-lite","messages":[{"role":"user","content":"Say ok in one word."}]}'
+   ```
+7. **Test streaming with `curl -N`:**
+   ```bash
+   curl -N -fsS https://<your-instabox-url>/v1/chat/completions \
+     -H "Content-Type: application/json" \
+     -H "Authorization: Bearer <your-gateway-key>" \
+     -d '{"model":"gemini-3.5-flash-lite","stream":true,"messages":[{"role":"user","content":"Count from 1 to 5."}]}'
+   ```

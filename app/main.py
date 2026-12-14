@@ -56,6 +56,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         total_timeout_seconds=settings.total_timeout_seconds,
     )
     if settings.gateway_api_key is None:
+        if settings.require_gateway_api_key:
+            raise RuntimeError(
+                "GATEWAY_API_KEY is required when REQUIRE_GATEWAY_API_KEY=true; "
+                "refusing to start without authentication."
+            )
         logger.warning("GATEWAY_API_KEY is not set; /v1/* authentication is disabled")
     try:
         yield

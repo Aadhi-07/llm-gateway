@@ -1,4 +1,4 @@
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,6 +25,8 @@ class Settings(BaseSettings):
 
     # Optional shared bearer key protecting /v1/* endpoints when exposed publicly.
     gateway_api_key: SecretStr | None = None
+    # When true (e.g. InstaBox public-port mode), refuse to start without GATEWAY_API_KEY.
+    require_gateway_api_key: bool = False
 
     # Local Ollama settings (runs on host; inside Docker use host.docker.internal)
     ollama_base_url: str = "http://localhost:11434"
@@ -66,6 +68,15 @@ class Settings(BaseSettings):
         if not value.get_secret_value().strip():
             raise ValueError("GEMINI_API_KEY must not be empty")
         return value
+
+    @model_validator(mode="after")
+    def validate_required_gateway_api_key(self) -> "Settings":
+        if self.require_gateway_api_key and self.gateway_api_key is None:
+            raise ValueError(
+                "GATEWAY_API_KEY is required when REQUIRE_GATEWAY_API_KEY=true; "
+                "refusing to start without authentication."
+            )
+        return self
 
     # Load from a local .env file if present (ignored in git).
     # Real environment variables always take precedence over .env.

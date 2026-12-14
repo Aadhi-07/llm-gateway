@@ -4,7 +4,7 @@ import time
 
 from fastapi.testclient import TestClient
 import httpx
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 import pytest
 
 from app.config import Settings, settings
@@ -149,3 +149,57 @@ def test_blank_gateway_api_key_normalizes_to_none(
     monkeypatch.setenv("GATEWAY_API_KEY", "   ")
     cfg = Settings(_env_file=None)
     assert cfg.gateway_api_key is None
+
+
+def test_settings_refuses_to_start_when_gateway_key_required_and_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("REQUIRE_GATEWAY_API_KEY", "true")
+    monkeypatch.delenv("GATEWAY_API_KEY", raising=False)
+    with pytest.raises(ValidationError, match="GATEWAY_API_KEY is required"):
+        Settings(_env_file=None)
+
+
+def test_settings_refuses_to_start_when_gateway_key_required_and_blank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("REQUIRE_GATEWAY_API_KEY", "true")
+    monkeypatch.setenv("GATEWAY_API_KEY", "   ")
+    with pytest.raises(ValidationError, match="GATEWAY_API_KEY is required"):
+        Settings(_env_file=None)
+
+
+def test_settings_allows_startup_when_gateway_key_required_and_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("REQUIRE_GATEWAY_API_KEY", "true")
+    monkeypatch.setenv("GATEWAY_API_KEY", "shared-secret-key")
+    cfg = Settings(_env_file=None)
+    assert cfg.require_gateway_api_key is True
+    assert cfg.gateway_api_key is not None
+    assert cfg.gateway_api_key.get_secret_value() == "shared-secret-key"
+
+
+def test_lifespan_refuses_to_start_when_gateway_key_required_and_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "require_gateway_api_key", True)
+    monkeypatch.setattr(settings, "gateway_api_key", None)
+
+    with pytest.raises(RuntimeError, match="GATEWAY_API_KEY is required"):
+        with TestClient(app):
+            pass
+
+
+def test_lifespan_starts_when_gateway_key_required_and_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "require_gateway_api_key", True)
+    monkeypatch.setattr(settings, "gateway_api_key", SecretStr("shared-secret-key"))
+
+    with TestClient(app) as client:
+        resp = client.get("/health")
+    assert resp.status_code == 200
