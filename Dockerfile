@@ -17,7 +17,9 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application source
+# Copy application source and Alembic migrations
+COPY alembic.ini ./
+COPY alembic/ ./alembic/
 COPY app/ ./app/
 
 # WHY run as a non-root user:
@@ -33,8 +35,7 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
 
-# WHY 0.0.0.0, single worker, and --proxy-headers:
-# 0.0.0.0 listens on all container interfaces; a single async worker keeps RAM
-# low on small VMs; --proxy-headers + --forwarded-allow-ips="*" trusts the
-# Caddy reverse proxy on the internal Docker network.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+# WHY run migrations before uvicorn:
+# Applying Alembic migrations on startup ensures the schema is ready after
+# fresh deploys on WSL or InstaBox without manual steps.
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips '*'"]

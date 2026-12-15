@@ -18,6 +18,9 @@ from app.router import Router
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 
 
+pytestmark = pytest.mark.usefixtures("bypass_v1_auth")
+
+
 def _sample_chat_response(model: str = "gemini-3.5-flash-lite") -> dict:
     return {
         "id": "chatcmpl-test123",
@@ -131,7 +134,7 @@ async def _post_with_mock_upstream(
                     },
                 )
         finally:
-            app.dependency_overrides.clear()
+            app.dependency_overrides.pop(get_router, None)
 
 
 def test_settings_requires_gemini_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -181,7 +184,7 @@ def test_gateway_success_with_fake_provider(caplog: pytest.LogCaptureFixture) ->
                     },
                 )
     finally:
-        app.dependency_overrides.clear()
+        app.dependency_overrides.pop(get_router, None)
 
     assert response.status_code == 200
     assert response.headers["x-gateway-provider-used"] == "stub-provider"
@@ -397,7 +400,7 @@ async def test_streaming_client_disconnect_closes_upstream_and_logs_request_id(
             with caplog.at_level(logging.INFO, logger="llm_gateway"):
                 await asyncio.wait_for(app(scope, receive, send), timeout=1.0)
         finally:
-            app.dependency_overrides.clear()
+            app.dependency_overrides.pop(get_router, None)
 
     assert closed is True
     assert "request_id=req-disconnect-1" in caplog.text

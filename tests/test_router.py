@@ -18,6 +18,9 @@ from app.schemas import (
 )
 
 
+pytestmark = pytest.mark.usefixtures("bypass_v1_auth")
+
+
 def _ok_response(content: str, model: str = "test-model") -> ChatCompletionResponse:
     return ChatCompletionResponse(
         id="chatcmpl-router-test",
@@ -117,7 +120,7 @@ async def _post_chat(
                 },
             )
     finally:
-        app.dependency_overrides.clear()
+        app.dependency_overrides.pop(get_router, None)
 
 
 async def test_success_on_first_try_no_retry_no_fallback(

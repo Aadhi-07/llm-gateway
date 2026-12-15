@@ -10,15 +10,17 @@ import uuid
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-# Holds the active request's ID across async calls without threading it through
-# every function signature.
+# Hold the active request's ID and tenant/key IDs across async calls without
+# threading them through every function signature.
 request_id_ctx: ContextVar[str | None] = ContextVar("request_id", default=None)
+tenant_id_ctx: ContextVar[str | None] = ContextVar("tenant_id", default=None)
+api_key_id_ctx: ContextVar[str | None] = ContextVar("api_key_id", default=None)
 
 _REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 # Safety net: strip common API key prefixes and Bearer tokens before writing logs.
 _SECRET_PATTERN = re.compile(
-    r"(?i)Bearer\s+\S+|sk-[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]+|AQ\.[A-Za-z0-9._-]{10,}"
+    r"(?i)Bearer\s+\S+|gw_[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]+|AQ\.[A-Za-z0-9._-]{10,}"
 )
 
 _STANDARD_RECORD_ATTRS = frozenset(
@@ -73,13 +75,21 @@ def resolve_request_id(header_value: str | None) -> str:
 
 
 class RequestIdFilter(logging.Filter):
-    """Inject the current request_id from contextvars onto every LogRecord."""
+    """Inject request_id, tenant_id, and api_key_id from contextvars onto every LogRecord."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if getattr(record, "request_id", None) is None:
             req_id = request_id_ctx.get()
             if req_id is not None:
                 record.request_id = req_id
+        if getattr(record, "tenant_id", None) is None:
+            t_id = tenant_id_ctx.get()
+            if t_id is not None:
+                record.tenant_id = t_id
+        if getattr(record, "api_key_id", None) is None:
+            k_id = api_key_id_ctx.get()
+            if k_id is not None:
+                record.api_key_id = k_id
         return True
 
 
@@ -117,6 +127,14 @@ class JsonFormatter(logging.Formatter):
         req_id = getattr(record, "request_id", None) or request_id_ctx.get()
         if req_id is not None:
             payload["request_id"] = redact_secrets(str(req_id))
+
+        tenant_id = getattr(record, "tenant_id", None) or tenant_id_ctx.get()
+        if tenant_id is not None:
+            payload["tenant_id"] = str(tenant_id)
+
+        api_key_id = getattr(record, "api_key_id", None) or api_key_id_ctx.get()
+        if api_key_id is not None:
+            payload["api_key_id"] = str(api_key_id)
 
         for key, value in record.__dict__.items():
             if key in _STANDARD_RECORD_ATTRS or key.startswith("_") or key in payload:
@@ -182,7 +200,9 @@ class RequestIDMiddleware:
                 break
 
         request_id = resolve_request_id(raw_request_id)
-        token = request_id_ctx.set(request_id)
+        req_token = request_id_ctx.set(request_id)
+        tenant_token = tenant_id_ctx.set(None)
+        key_token = api_key_id_ctx.set(None)
 
         async def send_with_request_id(message: Message) -> None:
             if message["type"] == "http.response.start":
@@ -193,4 +213,6 @@ class RequestIDMiddleware:
         try:
             await self.app(scope, receive, send_with_request_id)
         finally:
-            request_id_ctx.reset(token)
+            api_key_id_ctx.reset(key_token)
+            tenant_id_ctx.reset(tenant_token)
+            request_id_ctx.reset(req_token)

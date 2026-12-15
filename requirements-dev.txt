@@ -3,3 +3,6 @@
 
 # Official OpenAI SDK used solely by scripts/sdk_check.py to verify compatibility.
 openai>=1.50.0,<3.0.0
+
+# In-memory/file async SQLite driver used as fallback in unit tests when no Postgres URL is set.
+aiosqlite>=0.20.0,<1.0.0

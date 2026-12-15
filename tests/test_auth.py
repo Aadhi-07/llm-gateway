@@ -4,11 +4,15 @@ import time
 
 from fastapi.testclient import TestClient
 import httpx
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.auth import generate_api_key, hash_api_key
 from app.config import Settings, settings
 from app.main import app, get_router
+from app.models import ApiKey, Tenant
 from app.providers.base import Provider
 from app.router import Router
 from app.schemas import (
@@ -18,6 +22,7 @@ from app.schemas import (
     ChatMessage,
     ChatUsage,
 )
+from app.usage import flush_background_tasks
 
 
 def _ok_response() -> ChatCompletionResponse:
@@ -62,13 +67,12 @@ async def _post_chat(headers: dict[str, str] | None = None) -> httpx.Response:
                 json={"messages": [{"role": "user", "content": "Hi"}]},
             )
     finally:
-        app.dependency_overrides.clear()
+        app.dependency_overrides.pop(get_router, None)
 
 
-async def test_gateway_auth_missing_key_returns_401(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_missing_key_returns_401(
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    monkeypatch.setattr(settings, "gateway_api_key", SecretStr("shared-secret-key"))
     response = await _post_chat()
 
     assert response.status_code == 401
@@ -82,42 +86,101 @@ async def test_gateway_auth_missing_key_returns_401(
     }
 
 
-async def test_gateway_auth_wrong_key_returns_401_and_never_logs_secret(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_unknown_key_returns_401_and_never_logs_secret(
+    db_session_factory: async_sessionmaker[AsyncSession],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(settings, "gateway_api_key", SecretStr("shared-secret-key"))
-    wrong_key = "wrong-secret-xyz-999"
+    wrong_key = "gw_wrong-secret-xyz-999"
 
     with caplog.at_level(logging.INFO, logger="llm_gateway"):
         response = await _post_chat(headers={"Authorization": f"Bearer {wrong_key}"})
 
     assert response.status_code == 401
     assert wrong_key not in caplog.text
-    assert "shared-secret-key" not in caplog.text
-
-
-async def test_gateway_auth_correct_key_returns_200_and_never_logs_secret(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    secret = "shared-secret-key"
-    monkeypatch.setattr(settings, "gateway_api_key", SecretStr(secret))
-
-    with caplog.at_level(logging.INFO, logger="llm_gateway"):
-        response = await _post_chat(headers={"Authorization": f"Bearer {secret}"})
-
-    assert response.status_code == 200
-    assert response.json()["choices"][0]["message"]["content"] == "Authorized!"
-    assert secret not in caplog.text
     assert "Authorization" not in caplog.text
 
 
-async def test_health_and_root_stay_public_when_gateway_key_set(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_revoked_and_disabled_and_unknown_keys_return_identical_401(
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    monkeypatch.setattr(settings, "gateway_api_key", SecretStr("shared-secret-key"))
+    active_raw, active_prefix, active_hash = generate_api_key()
+    revoked_raw, revoked_prefix, revoked_hash = generate_api_key()
+    disabled_raw, disabled_prefix, disabled_hash = generate_api_key()
 
+    async with db_session_factory() as session:
+        enabled_tenant = Tenant(name="enabled-co")
+        disabled_tenant = Tenant(name="disabled-co")
+        session.add_all([enabled_tenant, disabled_tenant])
+        await session.flush()
+
+        session.add_all(
+            [
+                ApiKey(
+                    tenant_id=enabled_tenant.id,
+                    key_prefix=active_prefix,
+                    key_hash=active_hash,
+                    label="active",
+                ),
+                ApiKey(
+                    tenant_id=enabled_tenant.id,
+                    key_prefix=revoked_prefix,
+                    key_hash=revoked_hash,
+                    label="revoked",
+                ),
+                ApiKey(
+                    tenant_id=disabled_tenant.id,
+                    key_prefix=disabled_prefix,
+                    key_hash=disabled_hash,
+                    label="tenant-disabled",
+                ),
+            ]
+        )
+        await session.commit()
+
+    # Unknown key
+    resp_unknown = await _post_chat(
+        headers={"Authorization": "Bearer gw_unknown-key-12345"}
+    )
+
+    # Revoke key directly and test immediately
+    async with db_session_factory() as session:
+        key_row = (
+            await session.execute(select(ApiKey).where(ApiKey.key_hash == revoked_hash))
+        ).scalar_one()
+        from app.models import utcnow
+
+        key_row.revoked_at = utcnow()
+        await session.commit()
+
+    resp_revoked = await _post_chat(headers={"Authorization": f"Bearer {revoked_raw}"})
+
+    # Disable tenant directly and test immediately
+    async with db_session_factory() as session:
+        tenant_row = (
+            await session.execute(select(Tenant).where(Tenant.name == "disabled-co"))
+        ).scalar_one()
+        from app.models import utcnow
+
+        tenant_row.disabled_at = utcnow()
+        await session.commit()
+
+    resp_disabled = await _post_chat(
+        headers={"Authorization": f"Bearer {disabled_raw}"}
+    )
+
+    # Active key still works
+    resp_active = await _post_chat(headers={"Authorization": f"Bearer {active_raw}"})
+    assert resp_active.status_code == 200
+
+    assert resp_unknown.status_code == 401
+    assert resp_revoked.status_code == 401
+    assert resp_disabled.status_code == 401
+    assert resp_unknown.json() == resp_revoked.json() == resp_disabled.json()
+
+
+async def test_health_and_root_stay_public(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://test",
@@ -129,77 +192,81 @@ async def test_health_and_root_stay_public_when_gateway_key_set(
     assert root_resp.status_code == 200
 
 
-def test_startup_logs_warning_when_gateway_key_unset(
+async def test_legacy_shared_key_only_works_when_flag_enabled(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "legacy-shared-secret"
+    monkeypatch.setattr(settings, "gateway_api_key", SecretStr(secret))
+
+    # Default false -> rejected
+    monkeypatch.setattr(settings, "legacy_shared_key_enabled", False)
+    denied = await _post_chat(headers={"Authorization": f"Bearer {secret}"})
+    assert denied.status_code == 401
+
+    # Explicitly enabled -> accepted
+    monkeypatch.setattr(settings, "legacy_shared_key_enabled", True)
+    allowed = await _post_chat(headers={"Authorization": f"Bearer {secret}"})
+    assert allowed.status_code == 200
+
+
+def test_startup_logs_warning_when_legacy_shared_key_enabled(
+    db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(settings, "gateway_api_key", None)
+    monkeypatch.setattr(settings, "legacy_shared_key_enabled", True)
+    monkeypatch.setattr(settings, "gateway_api_key", SecretStr("legacy-shared-secret"))
 
     with caplog.at_level(logging.WARNING, logger="llm_gateway"):
         with TestClient(app):
             pass
 
-    assert "GATEWAY_API_KEY is not set; /v1/* authentication is disabled" in caplog.text
+    assert "LEGACY_SHARED_KEY_ENABLED=true" in caplog.text
 
 
-def test_blank_gateway_api_key_normalizes_to_none(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_last_used_at_debounced_once_per_minute(
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
+    raw_key, prefix, key_hash = generate_api_key()
+    async with db_session_factory() as session:
+        tenant = Tenant(name="debounce-tenant")
+        session.add(tenant)
+        await session.flush()
+        api_key = ApiKey(
+            tenant_id=tenant.id,
+            key_prefix=prefix,
+            key_hash=key_hash,
+            label="debounced",
+        )
+        session.add(api_key)
+        await session.commit()
+        key_id = api_key.id
+
+    resp1 = await _post_chat(headers={"Authorization": f"Bearer {raw_key}"})
+    assert resp1.status_code == 200
+    await flush_background_tasks(app)
+
+    async with db_session_factory() as session:
+        first_ts = (await session.get(ApiKey, key_id)).last_used_at  # type: ignore[union-attr]
+    assert first_ts is not None
+
+    # Second immediate request must not overwrite last_used_at
+    resp2 = await _post_chat(headers={"Authorization": f"Bearer {raw_key}"})
+    assert resp2.status_code == 200
+    await flush_background_tasks(app)
+
+    async with db_session_factory() as session:
+        second_ts = (await session.get(ApiKey, key_id)).last_used_at  # type: ignore[union-attr]
+    assert second_ts == first_ts
+
+
+def test_blank_secrets_normalize_to_none(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setenv("GATEWAY_API_KEY", "   ")
+    monkeypatch.setenv("ADMIN_API_KEY", "   ")
     cfg = Settings(_env_file=None)
     assert cfg.gateway_api_key is None
-
-
-def test_settings_refuses_to_start_when_gateway_key_required_and_unset(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setenv("REQUIRE_GATEWAY_API_KEY", "true")
-    monkeypatch.delenv("GATEWAY_API_KEY", raising=False)
-    with pytest.raises(ValidationError, match="GATEWAY_API_KEY is required"):
-        Settings(_env_file=None)
-
-
-def test_settings_refuses_to_start_when_gateway_key_required_and_blank(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setenv("REQUIRE_GATEWAY_API_KEY", "true")
-    monkeypatch.setenv("GATEWAY_API_KEY", "   ")
-    with pytest.raises(ValidationError, match="GATEWAY_API_KEY is required"):
-        Settings(_env_file=None)
-
-
-def test_settings_allows_startup_when_gateway_key_required_and_set(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setenv("REQUIRE_GATEWAY_API_KEY", "true")
-    monkeypatch.setenv("GATEWAY_API_KEY", "shared-secret-key")
-    cfg = Settings(_env_file=None)
-    assert cfg.require_gateway_api_key is True
-    assert cfg.gateway_api_key is not None
-    assert cfg.gateway_api_key.get_secret_value() == "shared-secret-key"
-
-
-def test_lifespan_refuses_to_start_when_gateway_key_required_and_unset(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(settings, "require_gateway_api_key", True)
-    monkeypatch.setattr(settings, "gateway_api_key", None)
-
-    with pytest.raises(RuntimeError, match="GATEWAY_API_KEY is required"):
-        with TestClient(app):
-            pass
-
-
-def test_lifespan_starts_when_gateway_key_required_and_set(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(settings, "require_gateway_api_key", True)
-    monkeypatch.setattr(settings, "gateway_api_key", SecretStr("shared-secret-key"))
-
-    with TestClient(app) as client:
-        resp = client.get("/health")
-    assert resp.status_code == 200
+    assert cfg.admin_api_key is None
+    assert cfg.legacy_shared_key_enabled is False
+    assert hash_api_key("gw_test") != "gw_test"

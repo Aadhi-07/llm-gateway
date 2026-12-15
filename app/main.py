@@ -9,8 +9,10 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 import httpx
 
-from app.auth import GatewayAuthMiddleware
+from app.admin import admin_router
+from app.auth import AuthContext, GatewayAuthError, require_api_key
 from app.config import settings
+from app.db import create_engine_and_session_factory
 from app.logging_config import (
     RequestIDMiddleware,
     configure_logging,
@@ -24,6 +26,7 @@ from app.schemas import (
     ChatCompletionResponse,
     HealthResponse,
 )
+from app.usage import flush_background_tasks, schedule_usage_log
 
 configure_logging(settings.log_level)
 logger = logging.getLogger("llm_gateway")
@@ -31,19 +34,20 @@ logger = logging.getLogger("llm_gateway")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Create one shared AsyncClient on startup and close it on shutdown.
-
-    WHY reuse one AsyncClient:
-    Sharing a single client across requests pools TCP/TLS connections for lower
-    latency and avoids exhausting sockets under load.
-    """
+    """Initialize shared HTTP client, DB engine, and router on startup."""
     timeout = httpx.Timeout(
         timeout=settings.request_timeout_read,
         connect=settings.request_timeout_connect,
     )
     http_client = httpx.AsyncClient(timeout=timeout)
     providers = build_provider_registry(http_client, settings)
+    db_engine, session_factory = create_engine_and_session_factory(settings.database_url)
+
     app.state.http_client = http_client
+    app.state.db_engine = db_engine
+    app.state.session_factory = session_factory
+    app.state.background_tasks = set()
+    app.state.last_used_seen = {}
     app.state.providers = providers
     app.state.router = Router(
         providers=providers,
@@ -55,16 +59,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cb_cooldown_seconds=settings.cb_cooldown_seconds,
         total_timeout_seconds=settings.total_timeout_seconds,
     )
-    if settings.gateway_api_key is None:
-        if settings.require_gateway_api_key:
-            raise RuntimeError(
-                "GATEWAY_API_KEY is required when REQUIRE_GATEWAY_API_KEY=true; "
-                "refusing to start without authentication."
+    if settings.legacy_shared_key_enabled:
+        if settings.gateway_api_key is not None:
+            logger.warning(
+                "LEGACY_SHARED_KEY_ENABLED=true; legacy shared GATEWAY_API_KEY "
+                "authentication is active for migration."
             )
-        logger.warning("GATEWAY_API_KEY is not set; /v1/* authentication is disabled")
+        else:
+            logger.warning(
+                "LEGACY_SHARED_KEY_ENABLED=true, but GATEWAY_API_KEY is unset."
+            )
     try:
         yield
     finally:
+        await flush_background_tasks(app)
+        await db_engine.dispose()
         await http_client.aclose()
 
 
@@ -72,8 +81,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 # FastAPI is async-first (built on Starlette/ASGI) and uses Pydantic v2
 # natively, which makes it ideal for I/O-bound LLM proxying with low RAM usage.
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
-app.add_middleware(GatewayAuthMiddleware)
 app.add_middleware(RequestIDMiddleware)
+app.include_router(admin_router)
+
+
+@app.exception_handler(GatewayAuthError)
+async def auth_error_handler(
+    request: Request, exc: GatewayAuthError
+) -> JSONResponse:
+    """Return consistent OpenAI-style 401 JSON for all auth failures."""
+    return JSONResponse(
+        status_code=401,
+        content={
+            "error": {
+                "message": "Invalid or missing API key",
+                "type": "authentication_error",
+                "code": "invalid_api_key",
+            }
+        },
+    )
 
 
 @app.exception_handler(ProviderError)
@@ -193,11 +219,69 @@ def _log_request_completed(
     logger.log(level, " ".join(parts), extra=extra)
 
 
+def _record_request_completed(
+    app_instance: FastAPI,
+    *,
+    level: int,
+    request_id: str,
+    auth: AuthContext,
+    method: str,
+    path: str,
+    status: int,
+    provider_used: str | None,
+    model: str | None,
+    fallback_used: bool,
+    attempts: int,
+    latency_ms: float,
+    stream: bool,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    total_tokens: int | None = None,
+    time_to_first_chunk_ms: float | None = None,
+    client_disconnected: bool = False,
+) -> None:
+    """Emit request_completed log line and enqueue matching usage_logs row."""
+    _log_request_completed(
+        level=level,
+        request_id=request_id,
+        method=method,
+        path=path,
+        status=status,
+        provider_used=provider_used,
+        fallback_used=fallback_used,
+        attempts=attempts,
+        latency_ms=latency_ms,
+        stream=stream,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        time_to_first_chunk_ms=time_to_first_chunk_ms,
+        client_disconnected=client_disconnected,
+    )
+    schedule_usage_log(
+        app_instance,
+        request_id=request_id,
+        tenant_id=auth.tenant_id,
+        api_key_id=auth.api_key_id,
+        provider=provider_used,
+        model=model,
+        status=status,
+        latency_ms=latency_ms,
+        time_to_first_chunk_ms=time_to_first_chunk_ms,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        stream=stream,
+        fallback_used=fallback_used,
+    )
+
+
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse)
 async def chat_completions(
     request: ChatCompletionRequest,
     http_request: Request,
     http_response: Response,
+    auth: Annotated[AuthContext, Depends(require_api_key)],
     router: Annotated[Router, Depends(get_router)],
 ) -> ChatCompletionResponse | StreamingResponse:
     """Route non-streaming or SSE streaming chat completion requests."""
@@ -213,13 +297,16 @@ async def chat_completions(
                 request, pinned_provider=pinned_provider, request_id=request_id
             )
         except ProviderError as exc:
-            _log_request_completed(
+            _record_request_completed(
+                http_request.app,
                 level=logging.WARNING,
                 request_id=request_id,
+                auth=auth,
                 method=method,
                 path=path,
                 status=exc.status_code,
                 provider_used=None,
+                model=request.model,
                 fallback_used=False,
                 attempts=exc.attempts or 0,
                 latency_ms=round((time.perf_counter() - start) * 1000, 2),
@@ -232,13 +319,16 @@ async def chat_completions(
             "true" if meta.fallback_used else "false"
         )
         usage = chat_response.usage
-        _log_request_completed(
+        _record_request_completed(
+            http_request.app,
             level=logging.INFO,
             request_id=request_id,
+            auth=auth,
             method=method,
             path=path,
             status=200,
             provider_used=meta.provider_used,
+            model=chat_response.model,
             fallback_used=meta.fallback_used,
             attempts=meta.attempts,
             latency_ms=round((time.perf_counter() - start) * 1000, 2),
@@ -254,13 +344,16 @@ async def chat_completions(
             request, pinned_provider=pinned_provider, request_id=request_id
         )
     except ProviderError as exc:
-        _log_request_completed(
+        _record_request_completed(
+            http_request.app,
             level=logging.WARNING,
             request_id=request_id,
+            auth=auth,
             method=method,
             path=path,
             status=exc.status_code,
             provider_used=None,
+            model=request.model,
             fallback_used=False,
             attempts=exc.attempts or 0,
             latency_ms=round((time.perf_counter() - start) * 1000, 2),
@@ -290,13 +383,16 @@ async def chat_completions(
             completed = True
         finally:
             await close_stream_safely(opened.stream_iter)
-            _log_request_completed(
+            _record_request_completed(
+                http_request.app,
                 level=logging.INFO,
                 request_id=request_id,
+                auth=auth,
                 method=method,
                 path=path,
                 status=200,
                 provider_used=meta.provider_used,
+                model=request.model,
                 fallback_used=meta.fallback_used,
                 attempts=meta.attempts,
                 latency_ms=round((time.perf_counter() - start) * 1000, 2),

@@ -1,4 +1,26 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-gateway}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME}
+      POSTGRES_DB: ${POSTGRES_DB:-gateway}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-gateway} -d ${POSTGRES_DB:-gateway}",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    # Not published on a host port; only reachable on the internal Compose network.
+    mem_limit: 256m
+    restart: unless-stopped
+
   gateway:
     build: .
     ports:
@@ -6,8 +28,10 @@ services:
     env_file:
       - .env
     environment:
-      # InstaBox exposes port 8000 directly over HTTPS, so auth must never be disabled.
-      REQUIRE_GATEWAY_API_KEY: "true"
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-gateway}:${POSTGRES_PASSWORD:-CHANGE_ME}@postgres:5432/${POSTGRES_DB:-gateway}}
+    depends_on:
+      postgres:
+        condition: service_healthy
     healthcheck:
       test:
         [
@@ -22,3 +46,6 @@ services:
       start_period: 10s
     mem_limit: 512m
     restart: unless-stopped
+
+volumes:
+  postgres_data:

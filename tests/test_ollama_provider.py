@@ -21,6 +21,9 @@ from app.router import Router
 from app.schemas import ChatCompletionRequest
 
 
+pytestmark = pytest.mark.usefixtures("bypass_v1_auth")
+
+
 def _sample_ollama_response(model: str = "llama3.2:1b") -> dict:
     return {
         "model": model,
@@ -98,7 +101,7 @@ async def _post_via_registry(
                     },
                 )
         finally:
-            app.dependency_overrides.clear()
+            app.dependency_overrides.pop(get_router, None)
 
 
 def test_to_ollama_request_maps_fields_and_overrides_model() -> None:

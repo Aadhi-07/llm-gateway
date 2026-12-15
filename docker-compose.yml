@@ -1,4 +1,27 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-gateway}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME}
+      POSTGRES_DB: ${POSTGRES_DB:-gateway}
+    volumes:
+      # Named volume persists tenants, API keys, and usage logs across restarts.
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-gateway} -d ${POSTGRES_DB:-gateway}",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    # Keep Postgres light on 3.5 GB WSL dev hosts; never publish on a host port.
+    mem_limit: 256m
+    restart: unless-stopped
+
   gateway:
     build: .
     env_file:
@@ -7,11 +30,15 @@ services:
       # Default to host-gateway so the container can reach Ollama on the host.
       # On a VM without Ollama, set PROVIDER_ORDER=gemini in .env.
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-gateway}:${POSTGRES_PASSWORD:wQXHrpXO4kao4CcPy03pjfny1DMb9cmr}@postgres:5432/${POSTGRES_DB:-gateway}}
     expose:
       - "8000"
     extra_hosts:
       # WHY host-gateway: allows Linux/WSL containers to resolve host.docker.internal.
       - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
     healthcheck:
       test:
         [
@@ -45,5 +72,6 @@ services:
     restart: unless-stopped
 
 volumes:
+  postgres_data:
   caddy_data:
   caddy_config:

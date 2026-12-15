@@ -164,3 +164,46 @@ InstaBox publishes a container port as its own HTTPS URL, so Caddy is not needed
      -H "Authorization: Bearer <your-gateway-key>" \
      -d '{"model":"gemini-3.5-flash-lite","stream":true,"messages":[{"role":"user","content":"Count from 1 to 5."}]}'
    ```
+
+## Stage 2a: Postgres, Per-Tenant API Keys, and Admin API
+
+### How API Keys Work and Why They're Hashed
+
+- Every `/v1/*` request requires `Authorization: Bearer <key>`.
+- Keys are generated with `"gw_" + secrets.token_urlsafe(32)` (256 bits of CSPRNG entropy).
+- **Only a SHA-256 hash** (`key_hash`) and the **first 8 characters** (`key_prefix`, e.g. `gw_AbCdE`) are stored in Postgres (`api_keys`). Because keys have 256 bits of random entropy rather than low-entropy user passwords, SHA-256 resists offline brute-force while keeping per-request auth fast.
+- The plaintext key is returned **once** at creation (`POST /admin/tenants/{id}/keys`) and can never be retrieved again.
+- Incoming Bearer tokens are hashed, looked up against non-revoked keys for enabled tenants, and verified with constant-time `hmac.compare_digest`. Unknown, revoked, and disabled-tenant keys all return the exact same `401` OpenAI-style error JSON.
+- `last_used_at` is updated in the background at most once every 60 seconds per key, and `usage_logs` rows are inserted in the background so DB writes never add latency or fail user requests.
+
+### Admin API (`/admin/*`)
+
+Protected by `Authorization: Bearer $ADMIN_API_KEY` (constant-time compare). If `ADMIN_API_KEY` is unset, all `/admin/*` endpoints are disabled and return `404`.
+
+| Method & Path | Request Body / Query | Description |
+| --- | --- | --- |
+| `POST /admin/tenants` | `{"name": "acme"}` | Create a tenant (`201`) |
+| `GET /admin/tenants` | — | List tenants with `active_key_count` |
+| `POST /admin/tenants/{id}/keys` | `{"label": "prod"}` | Issue a key; returns full `key` once (`201`) |
+| `DELETE /admin/keys/{id}` | — | Revoke a key (`revoked_at`, idempotent) |
+| `POST /admin/tenants/{id}/disable` | — | Disable a tenant (`disabled_at`, idempotent) |
+| `GET /admin/tenants/{id}/usage` | `?days=7` (`1..90`) | Daily `request_count`, `error_count`, `avg_latency_ms`, `p95_latency_ms`, and token sums (nulls as `0`) |
+
+### Helper Script & Legacy Cutover
+
+Issue a key for a tenant via curl:
+```bash
+ADMIN_API_KEY=<your-admin-key> ./scripts/create_tenant_key.sh acme prod-cli
+```
+
+To migrate from the Stage 1 single shared `GATEWAY_API_KEY` without downtime, set `LEGACY_SHARED_KEY_ENABLED=true` temporarily (the gateway logs a `WARNING` on startup), issue per-tenant keys, then remove `LEGACY_SHARED_KEY_ENABLED` and `GATEWAY_API_KEY`.
+
+### Database Backups
+
+Run `pg_dump` into `./backups` (git-ignored):
+```bash
+./scripts/backup_db.sh
+# Or for InstaBox compose:
+COMPOSE_FILE=docker-compose.instabox.yml ./scripts/backup_db.sh
+```
+> **InstaBox durability note:** The free InstaBox machine can lose container/volume state unexpectedly. Copy `./backups/*.sql.gz` off the machine regularly.

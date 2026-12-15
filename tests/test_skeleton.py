@@ -3,6 +3,7 @@ import time
 import uuid
 
 from fastapi.testclient import TestClient
+import pytest
 
 from app.main import app, get_router
 from app.providers.base import Provider
@@ -14,6 +15,9 @@ from app.schemas import (
     ChatMessage,
     ChatUsage,
 )
+
+
+pytestmark = pytest.mark.usefixtures("bypass_v1_auth")
 
 
 class FakeEchoProvider(Provider):
@@ -95,7 +99,7 @@ def test_chat_completions_mock_openai_format() -> None:
             }
             response = client.post("/v1/chat/completions", json=payload)
     finally:
-        app.dependency_overrides.clear()
+        app.dependency_overrides.pop(get_router, None)
 
     assert response.status_code == 200
 

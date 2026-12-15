@@ -22,6 +22,9 @@ from app.schemas import (
 )
 
 
+pytestmark = pytest.mark.usefixtures("bypass_v1_auth")
+
+
 def _ok_response(content: str = "Model reply") -> ChatCompletionResponse:
     return ChatCompletionResponse(
         id="chatcmpl-log-test",
@@ -111,7 +114,7 @@ async def _post_chat(
                 },
             )
     finally:
-        app.dependency_overrides.clear()
+        app.dependency_overrides.pop(get_router, None)
 
 
 async def test_request_id_generated_echoed_and_replaced() -> None:
@@ -282,12 +285,13 @@ async def test_secrets_and_message_contents_never_appear_in_logs() -> None:
 
 
 def test_redact_secrets_safety_net() -> None:
-    sample = "Failed auth Bearer secret_abc sk-proj-12345 AIzaSy987654"
+    sample = "Failed auth Bearer secret_abc gw_secretToken123 sk-proj-12345 AIzaSy987654"
     redacted = redact_secrets(sample)
     assert "secret_abc" not in redacted
+    assert "gw_secretToken123" not in redacted
     assert "sk-proj-12345" not in redacted
     assert "AIzaSy987654" not in redacted
-    assert redacted.count("[REDACTED]") == 3
+    assert redacted.count("[REDACTED]") == 4
 
 
 async def test_health_endpoint_logs_at_debug_only() -> None:
