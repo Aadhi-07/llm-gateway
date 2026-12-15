@@ -32,10 +32,13 @@ class GatewayAuthError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class AuthContext:
-    """Authenticated tenant/key identity attached to /v1 requests."""
+    """Authenticated tenant/key identity and effective limit overrides."""
 
     tenant_id: uuid.UUID | None
     api_key_id: uuid.UUID | None
+    rpm_limit: int | None = None
+    daily_request_quota: int | None = None
+    max_concurrent: int | None = None
 
 
 def generate_api_key() -> tuple[str, str, str]:
@@ -140,7 +143,7 @@ async def require_api_key(
 
     presented_hash = hash_api_key(token)
     stmt = (
-        select(ApiKey)
+        select(ApiKey, Tenant)
         .join(Tenant, ApiKey.tenant_id == Tenant.id)
         .where(
             ApiKey.key_hash == presented_hash,
@@ -148,14 +151,15 @@ async def require_api_key(
             Tenant.disabled_at.is_(None),
         )
     )
-    result = await session.execute(stmt)
-    api_key = result.scalar_one_or_none()
+    row = (await session.execute(stmt)).first()
+    api_key = row[0] if row is not None else None
+    tenant = row[1] if row is not None else None
 
     expected_hash = api_key.key_hash if api_key is not None else _DUMMY_HASH
     hashes_match = hmac.compare_digest(
         presented_hash.encode("utf-8"), expected_hash.encode("utf-8")
     )
-    if api_key is None or not hashes_match:
+    if api_key is None or tenant is None or not hashes_match:
         raise GatewayAuthError()
 
     request.state.tenant_id = api_key.tenant_id
@@ -164,7 +168,13 @@ async def require_api_key(
     api_key_id_ctx.set(str(api_key.id))
 
     _maybe_schedule_last_used_update(request, api_key.id, api_key.last_used_at)
-    return AuthContext(tenant_id=api_key.tenant_id, api_key_id=api_key.id)
+    return AuthContext(
+        tenant_id=api_key.tenant_id,
+        api_key_id=api_key.id,
+        rpm_limit=tenant.rpm_limit,
+        daily_request_quota=tenant.daily_request_quota,
+        max_concurrent=tenant.max_concurrent,
+    )
 
 
 async def require_admin_key(request: Request) -> None:

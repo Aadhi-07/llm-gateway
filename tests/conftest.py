@@ -19,7 +19,9 @@ from app.config import settings  # noqa: E402
 from app.db import Base, create_engine_and_session_factory  # noqa: E402
 from app import models as _models  # noqa: E402, F401
 from app.main import app  # noqa: E402
+from app.ratelimit import create_redis_client  # noqa: E402
 from app.usage import flush_background_tasks  # noqa: E402
+from tests.fake_redis import FakeRedis  # noqa: E402
 
 
 @pytest.fixture
@@ -48,8 +50,19 @@ async def db_session_factory(
             await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
 
+    test_redis_url = os.environ.get("TEST_REDIS_URL")
+    if test_redis_url:
+        monkeypatch.setattr(settings, "redis_url", test_redis_url)
+        redis_client = create_redis_client(
+            test_redis_url, settings.redis_timeout_seconds
+        )
+        await redis_client.flushdb()
+    else:
+        redis_client = FakeRedis()
+
     app.state.db_engine = engine
     app.state.session_factory = session_factory
+    app.state.redis_client = redis_client
     app.state.background_tasks = set()
     app.state.last_used_seen = {}
 
@@ -57,9 +70,11 @@ async def db_session_factory(
         yield session_factory
     finally:
         await flush_background_tasks(app)
+        await redis_client.aclose()
         await engine.dispose()
         app.state.db_engine = None
         app.state.session_factory = None
+        app.state.redis_client = None
         app.state.last_used_seen = {}
 
 

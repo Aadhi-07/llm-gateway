@@ -38,6 +38,14 @@ class Tenant(Base):
     disabled_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, default=None
     )
+    # Optional per-tenant overrides; NULL falls back to gateway DEFAULT_* settings.
+    rpm_limit: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    daily_request_quota: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, default=None
+    )
+    max_concurrent: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, default=None
+    )
 
     api_keys: Mapped[list["ApiKey"]] = relationship(back_populates="tenant")
 

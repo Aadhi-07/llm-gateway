@@ -184,10 +184,12 @@ Protected by `Authorization: Bearer $ADMIN_API_KEY` (constant-time compare). If 
 | --- | --- | --- |
 | `POST /admin/tenants` | `{"name": "acme"}` | Create a tenant (`201`) |
 | `GET /admin/tenants` | — | List tenants with `active_key_count` |
+| `GET /admin/tenants/{id}` | — | Show tenant details, effective limits, and overrides |
+| `PATCH /admin/tenants/{id}/limits` | `{"rpm_limit": 60, "daily_request_quota": null}` | Set per-tenant limit overrides (`null` resets to defaults) |
 | `POST /admin/tenants/{id}/keys` | `{"label": "prod"}` | Issue a key; returns full `key` once (`201`) |
 | `DELETE /admin/keys/{id}` | — | Revoke a key (`revoked_at`, idempotent) |
 | `POST /admin/tenants/{id}/disable` | — | Disable a tenant (`disabled_at`, idempotent) |
-| `GET /admin/tenants/{id}/usage` | `?days=7` (`1..90`) | Daily `request_count`, `error_count`, `avg_latency_ms`, `p95_latency_ms`, and token sums (nulls as `0`) |
+| `GET /admin/tenants/{id}/usage` | `?days=7` (`1..90`) | Daily `request_count`, `error_count`, `rate_limited_count`, `avg_latency_ms`, `p95_latency_ms`, and token sums (nulls as `0`) |
 
 ### Helper Script & Legacy Cutover
 
@@ -207,3 +209,44 @@ Run `pg_dump` into `./backups` (git-ignored):
 COMPOSE_FILE=docker-compose.instabox.yml ./scripts/backup_db.sh
 ```
 > **InstaBox durability note:** The free InstaBox machine can lose container/volume state unexpectedly. Copy `./backups/*.sql.gz` off the machine regularly.
+
+## Stage 2b: Per-Tenant Rate Limits & Quotas (Redis)
+
+### How Limits Work and Why a Token Bucket
+
+Every `/v1/*` request passes through three checks in order after authentication and before routing:
+
+1. **Concurrency cap (`INCR`/`DECR` + safety TTL):** Limits active in-flight requests (including open SSE streams) per tenant. Slots are released in a `finally` block on completion, upstream error, or stream disconnect, and a safety TTL prevents a crashed worker from permanently locking a tenant.
+2. **Requests-per-minute (`token bucket` via one atomic Redis Lua script):** Unlike fixed-minute windows (which let a caller send `2 × RPM` across a `:59` / `:00` boundary), a token bucket caps burst size at `rpm_limit` while refilling smoothly at `rpm_limit / 60` tokens/second using Redis's own `TIME` clock. Running the check/refill/decrement in one Lua script keeps concurrent requests atomic across workers.
+3. **Daily request quota (`INCR` with 48h expiry, UTC date key):** Protects upstream Gemini daily free/paid quotas. Because concurrency and RPM run first, rejected requests never consume the daily quota and never trip provider circuit breakers.
+
+If Redis fails or times out (>200 ms), `RATE_LIMIT_FAIL_MODE=open` (default) logs a `WARNING` and allows traffic through; `RATE_LIMIT_FAIL_MODE=closed` returns `503`.
+
+### Response Headers & 429 Body
+
+Every `/v1/*` response includes:
+- `X-RateLimit-Limit`: Tenant's effective RPM limit
+- `X-RateLimit-Remaining`: Whole tokens remaining in the bucket
+- `X-RateLimit-Reset`: Seconds until the bucket refills to full capacity
+- `X-Quota-Remaining-Day`: Remaining daily requests for the current UTC day
+
+Rejections return `429` with `Retry-After` (seconds) and an OpenAI-style error body (`code` is `"too_many_concurrent_requests"`, `"rate_limit_exceeded"`, or `"quota_exceeded"`):
+
+```json
+{
+  "error": {
+    "message": "Rate limit exceeded. Please retry later.",
+    "type": "rate_limit_error",
+    "code": "rate_limit_exceeded"
+  }
+}
+```
+
+### Default Limits
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `DEFAULT_RPM_LIMIT` | `30` | Token bucket capacity & refill rate (`rpm / 60` req/s) |
+| `DEFAULT_DAILY_REQUEST_QUOTA` | `500` | Max accepted `/v1` requests per tenant per UTC day |
+| `DEFAULT_MAX_CONCURRENT` | `3` | Max simultaneous in-flight / streaming requests per tenant |
+| `RATE_LIMIT_FAIL_MODE` | `open` | Behavior on Redis outage/timeout (`open` or `closed`) |

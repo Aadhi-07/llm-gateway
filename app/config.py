@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -33,6 +35,14 @@ class Settings(BaseSettings):
     legacy_shared_key_enabled: bool = False
     gateway_api_key: SecretStr | None = None
 
+    # Redis rate limits, concurrency caps, and daily request quotas
+    redis_url: str = "redis://localhost:6379/0"
+    redis_timeout_seconds: float = Field(default=0.2, gt=0)
+    default_rpm_limit: int = Field(default=30, ge=1)
+    default_daily_request_quota: int = Field(default=500, ge=1)
+    default_max_concurrent: int = Field(default=3, ge=1)
+    rate_limit_fail_mode: Literal["open", "closed"] = "open"
+
     # Local Ollama settings (runs on host; inside Docker use host.docker.internal)
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.2:1b"
@@ -67,13 +77,20 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("database_url")
+    @field_validator("database_url", "redis_url")
     @classmethod
-    def validate_database_url(cls, value: str) -> str:
+    def validate_non_empty_url(cls, value: str) -> str:
         stripped = value.strip()
         if not stripped:
-            raise ValueError("DATABASE_URL must not be empty")
+            raise ValueError("URL setting must not be empty")
         return stripped
+
+    @field_validator("rate_limit_fail_mode", mode="before")
+    @classmethod
+    def normalize_fail_mode(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
     @field_validator("gemini_api_key")
     @classmethod

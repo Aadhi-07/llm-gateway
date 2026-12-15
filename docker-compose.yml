@@ -22,6 +22,19 @@ services:
     mem_limit: 256m
     restart: unless-stopped
 
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    # Ephemeral rate-limit state only; no host port published, capped at 96m RAM.
+    mem_limit: 96m
+    restart: unless-stopped
+
   gateway:
     build: .
     env_file:
@@ -31,6 +44,7 @@ services:
       # On a VM without Ollama, set PROVIDER_ORDER=gemini in .env.
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-gateway}:${POSTGRES_PASSWORD:wQXHrpXO4kao4CcPy03pjfny1DMb9cmr}@postgres:5432/${POSTGRES_DB:-gateway}}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
     expose:
       - "8000"
     extra_hosts:
@@ -38,6 +52,8 @@ services:
       - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     healthcheck:
       test:

@@ -202,15 +202,13 @@ async def test_full_key_lifecycle_usage_logging_and_no_plaintext_in_db(
 
             await flush_background_tasks(app)
 
-            # Verify usage_logs rows
+            # Verify usage_logs rows (background tasks may commit in either order)
             async with db_session_factory() as session:
-                usage_rows = (
-                    await session.execute(
-                        select(UsageLog).order_by(UsageLog.id.asc())
-                    )
-                ).scalars().all()
+                usage_rows = (await session.execute(select(UsageLog))).scalars().all()
             assert len(usage_rows) == 2
-            sync_row, stream_row = usage_rows
+            by_req = {row.request_id: row for row in usage_rows}
+            sync_row = by_req["req-tenant-sync"]
+            stream_row = by_req["req-tenant-stream"]
             assert sync_row.request_id == "req-tenant-sync"
             assert str(sync_row.tenant_id) == tenant_id
             assert str(sync_row.api_key_id) == key_id

@@ -20,6 +20,13 @@ from app.logging_config import (
 )
 from app.providers.base import ProviderError
 from app.providers.registry import build_provider_registry
+from app.ratelimit import (
+    RateLimitError,
+    RateLimitLease,
+    RateLimiterUnavailableError,
+    create_redis_client,
+    enforce_rate_limits,
+)
 from app.router import Router, _MID_STREAM_ERROR_CHUNK, close_stream_safely
 from app.schemas import (
     ChatCompletionRequest,
@@ -42,10 +49,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     http_client = httpx.AsyncClient(timeout=timeout)
     providers = build_provider_registry(http_client, settings)
     db_engine, session_factory = create_engine_and_session_factory(settings.database_url)
+    redis_client = create_redis_client(
+        settings.redis_url, settings.redis_timeout_seconds
+    )
 
     app.state.http_client = http_client
     app.state.db_engine = db_engine
     app.state.session_factory = session_factory
+    app.state.redis_client = redis_client
     app.state.background_tasks = set()
     app.state.last_used_seen = {}
     app.state.providers = providers
@@ -73,6 +84,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         await flush_background_tasks(app)
+        await redis_client.aclose()
         await db_engine.dispose()
         await http_client.aclose()
 
@@ -102,13 +114,52 @@ async def auth_error_handler(
     )
 
 
+@app.exception_handler(RateLimitError)
+async def rate_limit_error_handler(
+    request: Request, exc: RateLimitError
+) -> JSONResponse:
+    """Return OpenAI-style 429 JSON with Retry-After and rate-limit headers."""
+    headers = dict(exc.headers)
+    headers["Retry-After"] = str(exc.retry_after)
+    return JSONResponse(
+        status_code=429,
+        headers=headers,
+        content={
+            "error": {
+                "message": exc.message,
+                "type": "rate_limit_error",
+                "code": exc.code,
+            }
+        },
+    )
+
+
+@app.exception_handler(RateLimiterUnavailableError)
+async def rate_limiter_unavailable_handler(
+    request: Request, exc: RateLimiterUnavailableError
+) -> JSONResponse:
+    """Return 503 when Redis fails under RATE_LIMIT_FAIL_MODE=closed."""
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": {
+                "message": "Rate limiter unavailable",
+                "type": "api_error",
+                "code": "rate_limiter_unavailable",
+            }
+        },
+    )
+
+
 @app.exception_handler(ProviderError)
 async def provider_error_handler(
     request: Request, exc: ProviderError
 ) -> JSONResponse:
     """Return OpenAI-style error JSON whenever a ProviderError is raised."""
+    headers: dict[str, str] = dict(getattr(request.state, "rate_limit_headers", {}))
     return JSONResponse(
         status_code=exc.status_code,
+        headers=headers,
         content={
             "error": {
                 "message": exc.message,
@@ -282,6 +333,7 @@ async def chat_completions(
     http_request: Request,
     http_response: Response,
     auth: Annotated[AuthContext, Depends(require_api_key)],
+    rate_limit: Annotated[RateLimitLease, Depends(enforce_rate_limits)],
     router: Annotated[Router, Depends(get_router)],
 ) -> ChatCompletionResponse | StreamingResponse:
     """Route non-streaming or SSE streaming chat completion requests."""
@@ -314,6 +366,8 @@ async def chat_completions(
             )
             raise
 
+        for header_name, header_value in rate_limit.headers.items():
+            http_response.headers[header_name] = header_value
         http_response.headers["X-Gateway-Provider-Used"] = meta.provider_used
         http_response.headers["X-Gateway-Fallback"] = (
             "true" if meta.fallback_used else "false"
@@ -363,6 +417,9 @@ async def chat_completions(
 
     time_to_first_chunk_ms = round((time.perf_counter() - start) * 1000, 2)
     meta = opened.metadata
+    # Transfer concurrency slot ownership to event_stream() so the slot stays
+    # held until the stream finishes, errors, or the client disconnects.
+    rate_limit.transferred_to_stream = True
 
     async def event_stream() -> AsyncIterator[str]:
         completed = False
@@ -383,6 +440,7 @@ async def chat_completions(
             completed = True
         finally:
             await close_stream_safely(opened.stream_iter)
+            await rate_limit.release()
             _record_request_completed(
                 http_request.app,
                 level=logging.INFO,
@@ -401,13 +459,15 @@ async def chat_completions(
                 client_disconnected=not completed,
             )
 
+    stream_headers = {
+        **rate_limit.headers,
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "X-Gateway-Provider-Used": meta.provider_used,
+        "X-Gateway-Fallback": "true" if meta.fallback_used else "false",
+    }
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-            "X-Gateway-Provider-Used": meta.provider_used,
-            "X-Gateway-Fallback": "true" if meta.fallback_used else "false",
-        },
+        headers=stream_headers,
     )

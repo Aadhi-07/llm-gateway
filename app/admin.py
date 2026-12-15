@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import generate_api_key, require_admin_key
+from app.config import settings
 from app.db import get_db_session
 from app.models import ApiKey, Tenant, UsageLog, utcnow
 
@@ -42,6 +43,25 @@ class TenantResponse(BaseModel):
 
 class TenantSummaryResponse(TenantResponse):
     active_key_count: int
+
+
+class TenantLimitsOverrides(BaseModel):
+    rpm_limit: int | None
+    daily_request_quota: int | None
+    max_concurrent: int | None
+
+
+class TenantLimitsUpdateRequest(BaseModel):
+    rpm_limit: int | None = Field(default=None, ge=1)
+    daily_request_quota: int | None = Field(default=None, ge=1)
+    max_concurrent: int | None = Field(default=None, ge=1)
+
+
+class TenantDetailResponse(TenantSummaryResponse):
+    rpm_limit: int
+    daily_request_quota: int
+    max_concurrent: int
+    overrides: TenantLimitsOverrides
 
 
 class KeyCreateRequest(BaseModel):
@@ -77,6 +97,7 @@ class DailyUsageResponse(BaseModel):
     date: str
     request_count: int
     error_count: int
+    rate_limited_count: int
     avg_latency_ms: float
     p95_latency_ms: float
     prompt_tokens: int
@@ -107,6 +128,43 @@ async def _get_tenant_or_404(session: AsyncSession, tenant_id: uuid.UUID) -> Ten
     if tenant is None:
         raise HTTPException(status_code=404, detail="Tenant not found")
     return tenant
+
+
+def _to_tenant_detail(tenant: Tenant, active_key_count: int) -> TenantDetailResponse:
+    return TenantDetailResponse(
+        id=tenant.id,
+        name=tenant.name,
+        created_at=tenant.created_at,
+        disabled_at=tenant.disabled_at,
+        active_key_count=active_key_count,
+        rpm_limit=(
+            tenant.rpm_limit
+            if tenant.rpm_limit is not None
+            else settings.default_rpm_limit
+        ),
+        daily_request_quota=(
+            tenant.daily_request_quota
+            if tenant.daily_request_quota is not None
+            else settings.default_daily_request_quota
+        ),
+        max_concurrent=(
+            tenant.max_concurrent
+            if tenant.max_concurrent is not None
+            else settings.default_max_concurrent
+        ),
+        overrides=TenantLimitsOverrides(
+            rpm_limit=tenant.rpm_limit,
+            daily_request_quota=tenant.daily_request_quota,
+            max_concurrent=tenant.max_concurrent,
+        ),
+    )
+
+
+async def _count_active_keys(session: AsyncSession, tenant_id: uuid.UUID) -> int:
+    stmt = select(func.count(ApiKey.id)).where(
+        ApiKey.tenant_id == tenant_id, ApiKey.revoked_at.is_(None)
+    )
+    return int((await session.execute(stmt)).scalar_one() or 0)
 
 
 @admin_router.post(
@@ -163,6 +221,39 @@ async def list_tenants(
         )
         for tenant, active_count in rows
     ]
+
+
+@admin_router.get("/tenants/{tenant_id}", response_model=TenantDetailResponse)
+async def get_tenant(
+    tenant_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> TenantDetailResponse:
+    """Return tenant details including effective rate limits and overrides."""
+    tenant = await _get_tenant_or_404(session, tenant_id)
+    active_count = await _count_active_keys(session, tenant.id)
+    return _to_tenant_detail(tenant, active_count)
+
+
+@admin_router.patch(
+    "/tenants/{tenant_id}/limits", response_model=TenantDetailResponse
+)
+async def update_tenant_limits(
+    tenant_id: uuid.UUID,
+    payload: TenantLimitsUpdateRequest,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> TenantDetailResponse:
+    """Update per-tenant rate limits/quotas (null resets a field to defaults)."""
+    tenant = await _get_tenant_or_404(session, tenant_id)
+    if "rpm_limit" in payload.model_fields_set:
+        tenant.rpm_limit = payload.rpm_limit
+    if "daily_request_quota" in payload.model_fields_set:
+        tenant.daily_request_quota = payload.daily_request_quota
+    if "max_concurrent" in payload.model_fields_set:
+        tenant.max_concurrent = payload.max_concurrent
+    await session.commit()
+    await session.refresh(tenant)
+    active_count = await _count_active_keys(session, tenant.id)
+    return _to_tenant_detail(tenant, active_count)
 
 
 @admin_router.post(
@@ -260,6 +351,9 @@ async def get_tenant_usage(
                 func.coalesce(
                     func.sum(case((UsageLog.status >= 400, 1), else_=0)), 0
                 ).label("error_count"),
+                func.coalesce(
+                    func.sum(case((UsageLog.status == 429, 1), else_=0)), 0
+                ).label("rate_limited_count"),
                 func.avg(UsageLog.latency_ms).label("avg_latency_ms"),
                 func.percentile_cont(0.95)
                 .within_group(UsageLog.latency_ms)
@@ -284,6 +378,7 @@ async def get_tenant_usage(
                 date=row.day.isoformat(),
                 request_count=int(row.request_count),
                 error_count=int(row.error_count),
+                rate_limited_count=int(row.rate_limited_count),
                 avg_latency_ms=round(float(row.avg_latency_ms or 0.0), 2),
                 p95_latency_ms=round(float(row.p95_latency_ms or 0.0), 2),
                 prompt_tokens=int(row.prompt_tokens),
@@ -320,6 +415,7 @@ async def get_tenant_usage(
                 date=day_str,
                 request_count=len(items),
                 error_count=sum(1 for entry in items if entry.status >= 400),
+                rate_limited_count=sum(1 for entry in items if entry.status == 429),
                 avg_latency_ms=round(sum(latencies) / len(latencies), 2),
                 p95_latency_ms=round(_percentile_cont_95(latencies), 2),
                 prompt_tokens=sum(entry.prompt_tokens or 0 for entry in items),
