@@ -15,7 +15,9 @@ from redis.exceptions import RedisError
 
 from app.auth import AuthContext, require_api_key
 from app.config import settings
+from app.db import get_session_factory
 from app.logging_config import request_id_ctx
+from app.rollup import get_tenant_monthly_spend
 from app.usage import schedule_usage_log
 
 logger = logging.getLogger("llm_gateway")
@@ -334,12 +336,72 @@ async def _acquire_limits(
         raise
 
 
+def _seconds_until_next_utc_month() -> int:
+    now = datetime.now(timezone.utc)
+    if now.month == 12:
+        next_month = now.replace(
+            year=now.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+    else:
+        next_month = now.replace(
+            month=now.month + 1, day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+    return max(1, math.ceil((next_month - now).total_seconds()))
+
+
+def _emit_rate_limited_and_raise(
+    request: Request,
+    *,
+    auth: AuthContext,
+    started: float,
+    which_limit: str,
+    code: str,
+    retry_after: int,
+    message: str,
+    headers: dict[str, str],
+) -> None:
+    request_id = request_id_ctx.get() or str(uuid.uuid4())
+    latency_ms = round((time.perf_counter() - started) * 1000, 2)
+    logger.info(
+        "request_id=%s tenant_id=%s limit=%s retry_after=%d",
+        request_id,
+        auth.tenant_id,
+        which_limit,
+        retry_after,
+        extra={
+            "event": "rate_limited",
+            "request_id": request_id,
+            "tenant_id": str(auth.tenant_id),
+            "limit": which_limit,
+            "retry_after": retry_after,
+        },
+    )
+    schedule_usage_log(
+        request.app,
+        request_id=request_id,
+        tenant_id=auth.tenant_id,
+        api_key_id=auth.api_key_id,
+        provider=None,
+        model=None,
+        status=429,
+        latency_ms=latency_ms,
+        stream=False,
+        fallback_used=False,
+    )
+    raise RateLimitError(
+        message=message,
+        code=code,
+        retry_after=retry_after,
+        headers=headers,
+    )
+
+
 async def enforce_rate_limits(
     request: Request,
     auth: Annotated[AuthContext, Depends(require_api_key)],
     redis_client: Annotated[Any, Depends(get_redis_client)],
 ) -> AsyncIterator[RateLimitLease]:
-    """FastAPI dependency enforcing concurrency, RPM, and daily quota after auth."""
+    """FastAPI dependency enforcing budget, concurrency, RPM, and daily quota."""
     started = time.perf_counter()
     rpm_limit = auth.rpm_limit or settings.default_rpm_limit
     daily_quota = auth.daily_request_quota or settings.default_daily_request_quota
@@ -356,6 +418,40 @@ async def enforce_rate_limits(
         request.state.rate_limit_headers = headers
         yield RateLimitLease(headers=headers)
         return
+
+    # Check monthly budget guardrail before consuming Redis daily quota.
+    if auth.monthly_budget_usd is not None:
+        try:
+            factory = get_session_factory(request)
+            async with factory() as session:
+                monthly_spend = await get_tenant_monthly_spend(
+                    session, auth.tenant_id
+                )
+        except Exception as exc:
+            logger.warning(
+                "Monthly budget lookup failed (%s); failing open: %s",
+                type(exc).__name__,
+                exc,
+            )
+        else:
+            if monthly_spend >= auth.monthly_budget_usd:
+                headers = _build_headers(
+                    rpm_limit=rpm_limit,
+                    remaining=rpm_limit,
+                    reset_seconds=0,
+                    quota_remaining=daily_quota,
+                )
+                request.state.rate_limit_headers = headers
+                _emit_rate_limited_and_raise(
+                    request,
+                    auth=auth,
+                    started=started,
+                    which_limit="monthly_budget",
+                    code="budget_exceeded",
+                    retry_after=_seconds_until_next_utc_month(),
+                    message="Monthly spend budget exceeded.",
+                    headers=headers,
+                )
 
     try:
         lease, rejection = await _acquire_limits(
@@ -390,38 +486,14 @@ async def enforce_rate_limits(
 
     if rejection is not None:
         which_limit, code, retry_after, message = rejection
-        request_id = request_id_ctx.get() or str(uuid.uuid4())
-        latency_ms = round((time.perf_counter() - started) * 1000, 2)
-        logger.info(
-            "request_id=%s tenant_id=%s limit=%s retry_after=%d",
-            request_id,
-            auth.tenant_id,
-            which_limit,
-            retry_after,
-            extra={
-                "event": "rate_limited",
-                "request_id": request_id,
-                "tenant_id": str(auth.tenant_id),
-                "limit": which_limit,
-                "retry_after": retry_after,
-            },
-        )
-        schedule_usage_log(
-            request.app,
-            request_id=request_id,
-            tenant_id=auth.tenant_id,
-            api_key_id=auth.api_key_id,
-            provider=None,
-            model=None,
-            status=429,
-            latency_ms=latency_ms,
-            stream=False,
-            fallback_used=False,
-        )
-        raise RateLimitError(
-            message=message,
+        _emit_rate_limited_and_raise(
+            request,
+            auth=auth,
+            started=started,
+            which_limit=which_limit,
             code=code,
             retry_after=retry_after,
+            message=message,
             headers=lease.headers,
         )
 

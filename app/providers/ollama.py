@@ -171,6 +171,23 @@ def from_ollama_stream_chunk(
         }
         events.append(f"data: {json.dumps(final_chunk)}\n\n")
 
+        if "prompt_eval_count" in data or "eval_count" in data:
+            prompt_tokens = int(data.get("prompt_eval_count") or 0)
+            completion_tokens = int(data.get("eval_count") or 0)
+            usage_chunk = {
+                "id": chunk_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
+            }
+            events.append(f"data: {json.dumps(usage_chunk)}\n\n")
+
     return events
 
 

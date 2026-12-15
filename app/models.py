@@ -1,16 +1,20 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal
 import uuid
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    Date,
     DateTime,
     Float,
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -45,6 +49,9 @@ class Tenant(Base):
     )
     max_concurrent: Mapped[int | None] = mapped_column(
         Integer, nullable=True, default=None
+    )
+    monthly_budget_usd: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 6), nullable=True, default=None
     )
 
     api_keys: Mapped[list["ApiKey"]] = relationship(back_populates="tenant")
@@ -119,5 +126,63 @@ class UsageLog(Base):
     total_tokens: Mapped[int | None] = mapped_column(
         Integer, nullable=True, default=None
     )
+    usage_source: Mapped[str | None] = mapped_column(
+        Text, nullable=True, default=None
+    )
+    cost_usd: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 6), nullable=True, default=None
+    )
+    price_version: Mapped[str | None] = mapped_column(
+        Text, nullable=True, default=None
+    )
     stream: Mapped[bool] = mapped_column(Boolean, nullable=False)
     fallback_used: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
+class ModelPrice(Base):
+    """Per-model token pricing with effective date windows."""
+
+    __tablename__ = "model_prices"
+    __table_args__ = (
+        UniqueConstraint(
+            "provider",
+            "model",
+            "effective_from",
+            name="uq_model_prices_provider_model_effective_from",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    input_per_million: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False)
+    output_per_million: Mapped[Decimal] = mapped_column(Numeric(12, 6), nullable=False)
+    effective_from: Mapped[date] = mapped_column(Date, nullable=False)
+    effective_to: Mapped[date | None] = mapped_column(
+        Date, nullable=True, default=None
+    )
+
+
+class DailyUsage(Base):
+    """Pre-aggregated per-tenant daily usage and cost rollups."""
+
+    __tablename__ = "daily_usage"
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("tenants.id"), primary_key=True
+    )
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    requests: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    errors: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rate_limited: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    prompt_tokens: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), nullable=False, default=0
+    )
+    completion_tokens: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), nullable=False, default=0
+    )
+    cost_usd: Mapped[Decimal] = mapped_column(
+        Numeric(14, 6), nullable=False, default=Decimal("0")
+    )

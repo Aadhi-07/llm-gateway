@@ -211,9 +211,10 @@ async def test_summary_log_contains_all_expected_fields_non_streaming_and_stream
     assert sse_log["stream"] is True
     assert sse_log["provider_used"] == "gemini"
     assert sse_log["fallback_used"] is False
-    assert sse_log["prompt_tokens"] is None
-    assert sse_log["completion_tokens"] is None
-    assert sse_log["total_tokens"] is None
+    assert sse_log["prompt_tokens"] == 6
+    assert sse_log["completion_tokens"] == 5
+    assert sse_log["total_tokens"] == 11
+    assert sse_log["usage_source"] == "estimated"
     assert isinstance(sse_log["time_to_first_chunk_ms"], float)
 
 

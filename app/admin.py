@@ -1,5 +1,6 @@
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 import math
 from typing import Annotated
 import uuid
@@ -14,6 +15,7 @@ from app.auth import generate_api_key, require_admin_key
 from app.config import settings
 from app.db import get_db_session
 from app.models import ApiKey, Tenant, UsageLog, utcnow
+from app.pricing import upsert_model_price
 
 admin_router = APIRouter(
     prefix="/admin",
@@ -49,18 +51,21 @@ class TenantLimitsOverrides(BaseModel):
     rpm_limit: int | None
     daily_request_quota: int | None
     max_concurrent: int | None
+    monthly_budget_usd: Decimal | None
 
 
 class TenantLimitsUpdateRequest(BaseModel):
     rpm_limit: int | None = Field(default=None, ge=1)
     daily_request_quota: int | None = Field(default=None, ge=1)
     max_concurrent: int | None = Field(default=None, ge=1)
+    monthly_budget_usd: Decimal | None = Field(default=None, ge=0)
 
 
 class TenantDetailResponse(TenantSummaryResponse):
     rpm_limit: int
     daily_request_quota: int
     max_concurrent: int
+    monthly_budget_usd: Decimal | None
     overrides: TenantLimitsOverrides
 
 
@@ -103,12 +108,51 @@ class DailyUsageResponse(BaseModel):
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    cost_usd: float
+    estimated_count: int
 
 
 class TenantUsageResponse(BaseModel):
     tenant_id: uuid.UUID
     days: int
     daily: list[DailyUsageResponse]
+
+
+class PriceUpsertRequest(BaseModel):
+    provider: str = Field(min_length=1, max_length=64)
+    model: str = Field(min_length=1, max_length=128)
+    input_per_million: Decimal = Field(ge=0)
+    output_per_million: Decimal = Field(ge=0)
+    effective_from: date | None = None
+    effective_to: date | None = None
+
+
+class ModelPriceResponse(BaseModel):
+    id: uuid.UUID
+    provider: str
+    model: str
+    input_per_million: Decimal
+    output_per_million: Decimal
+    effective_from: date
+    effective_to: date | None
+
+
+class TenantUsageRank(BaseModel):
+    tenant_id: uuid.UUID
+    tenant_name: str
+    requests: int
+    cost_usd: float
+
+
+class UsageSummaryResponse(BaseModel):
+    days: int
+    total_requests: int
+    total_cost_usd: float
+    p95_latency_ms: float
+    error_rate: float
+    fallback_rate: float
+    top_tenants_by_cost: list[TenantUsageRank]
+    top_tenants_by_requests: list[TenantUsageRank]
 
 
 def _percentile_cont_95(values: list[float]) -> float:
@@ -152,10 +196,12 @@ def _to_tenant_detail(tenant: Tenant, active_key_count: int) -> TenantDetailResp
             if tenant.max_concurrent is not None
             else settings.default_max_concurrent
         ),
+        monthly_budget_usd=tenant.monthly_budget_usd,
         overrides=TenantLimitsOverrides(
             rpm_limit=tenant.rpm_limit,
             daily_request_quota=tenant.daily_request_quota,
             max_concurrent=tenant.max_concurrent,
+            monthly_budget_usd=tenant.monthly_budget_usd,
         ),
     )
 
@@ -250,6 +296,8 @@ async def update_tenant_limits(
         tenant.daily_request_quota = payload.daily_request_quota
     if "max_concurrent" in payload.model_fields_set:
         tenant.max_concurrent = payload.max_concurrent
+    if "monthly_budget_usd" in payload.model_fields_set:
+        tenant.monthly_budget_usd = payload.monthly_budget_usd
     await session.commit()
     await session.refresh(tenant)
     active_count = await _count_active_keys(session, tenant.id)
@@ -333,9 +381,9 @@ async def disable_tenant(
 async def get_tenant_usage(
     tenant_id: uuid.UUID,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    days: int = Query(default=7, ge=1, le=90),
+    days: int = Query(default=30, ge=1, le=90),
 ) -> TenantUsageResponse:
-    """Return daily aggregated request, latency, and token metrics for a tenant."""
+    """Return daily aggregated requests, latency, tokens, and costs for a tenant."""
     await _get_tenant_or_404(session, tenant_id)
     cutoff = utcnow() - timedelta(days=days)
 
@@ -367,6 +415,13 @@ async def get_tenant_usage(
                 func.coalesce(
                     func.sum(func.coalesce(UsageLog.total_tokens, 0)), 0
                 ).label("total_tokens"),
+                func.coalesce(
+                    func.sum(func.coalesce(UsageLog.cost_usd, 0)), 0
+                ).label("cost_usd"),
+                func.coalesce(
+                    func.sum(case((UsageLog.usage_source == "estimated", 1), else_=0)),
+                    0,
+                ).label("estimated_count"),
             )
             .where(UsageLog.tenant_id == tenant_id, UsageLog.created_at >= cutoff)
             .group_by(day_bucket)
@@ -384,6 +439,8 @@ async def get_tenant_usage(
                 prompt_tokens=int(row.prompt_tokens),
                 completion_tokens=int(row.completion_tokens),
                 total_tokens=int(row.total_tokens),
+                cost_usd=round(float(row.cost_usd or 0.0), 6),
+                estimated_count=int(row.estimated_count),
             )
             for row in rows
         ]
@@ -410,6 +467,10 @@ async def get_tenant_usage(
     for day_str in sorted(grouped.keys()):
         items = grouped[day_str]
         latencies = [entry.latency_ms for entry in items]
+        total_cost = sum(
+            (Decimal(str(entry.cost_usd)) for entry in items if entry.cost_usd is not None),
+            Decimal("0"),
+        )
         daily.append(
             DailyUsageResponse(
                 date=day_str,
@@ -421,6 +482,129 @@ async def get_tenant_usage(
                 prompt_tokens=sum(entry.prompt_tokens or 0 for entry in items),
                 completion_tokens=sum(entry.completion_tokens or 0 for entry in items),
                 total_tokens=sum(entry.total_tokens or 0 for entry in items),
+                cost_usd=round(float(total_cost), 6),
+                estimated_count=sum(
+                    1 for entry in items if entry.usage_source == "estimated"
+                ),
             )
         )
     return TenantUsageResponse(tenant_id=tenant_id, days=days, daily=daily)
+
+
+@admin_router.put("/prices", response_model=ModelPriceResponse)
+async def set_model_price(
+    payload: PriceUpsertRequest,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ModelPriceResponse:
+    """Create or update model token pricing effective from a UTC date."""
+    effective_from = payload.effective_from or utcnow().date()
+    price = await upsert_model_price(
+        session,
+        provider=payload.provider,
+        model=payload.model,
+        input_per_million=payload.input_per_million,
+        output_per_million=payload.output_per_million,
+        effective_from=effective_from,
+        effective_to=payload.effective_to,
+    )
+    return ModelPriceResponse(
+        id=price.id,
+        provider=price.provider,
+        model=price.model,
+        input_per_million=price.input_per_million,
+        output_per_million=price.output_per_million,
+        effective_from=price.effective_from,
+        effective_to=price.effective_to,
+    )
+
+
+@admin_router.get("/usage/summary", response_model=UsageSummaryResponse)
+async def get_usage_summary(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    days: int = Query(default=7, ge=1, le=90),
+) -> UsageSummaryResponse:
+    """Return global gateway usage summary and top tenants by cost and requests."""
+    cutoff = utcnow() - timedelta(days=days)
+    bind = session.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else ""
+
+    if dialect_name == "postgresql":
+        totals_stmt = select(
+            func.count(UsageLog.id).label("total_requests"),
+            func.coalesce(func.sum(func.coalesce(UsageLog.cost_usd, 0)), 0).label(
+                "total_cost_usd"
+            ),
+            func.coalesce(
+                func.sum(case((UsageLog.status >= 400, 1), else_=0)), 0
+            ).label("error_count"),
+            func.coalesce(
+                func.sum(case((UsageLog.fallback_used.is_(True), 1), else_=0)), 0
+            ).label("fallback_count"),
+            func.percentile_cont(0.95)
+            .within_group(UsageLog.latency_ms)
+            .label("p95_latency_ms"),
+        ).where(UsageLog.created_at >= cutoff)
+        totals = (await session.execute(totals_stmt)).one()
+        total_requests = int(totals.total_requests or 0)
+        total_cost_usd = round(float(totals.total_cost_usd or 0.0), 6)
+        p95_latency_ms = round(float(totals.p95_latency_ms or 0.0), 2)
+        error_count = int(totals.error_count or 0)
+        fallback_count = int(totals.fallback_count or 0)
+    else:
+        logs = (
+            await session.execute(
+                select(UsageLog).where(UsageLog.created_at >= cutoff)
+            )
+        ).scalars().all()
+        total_requests = len(logs)
+        total_cost_usd = round(
+            float(
+                sum(
+                    (Decimal(str(r.cost_usd)) for r in logs if r.cost_usd is not None),
+                    Decimal("0"),
+                )
+            ),
+            6,
+        )
+        p95_latency_ms = round(
+            _percentile_cont_95([r.latency_ms for r in logs]), 2
+        )
+        error_count = sum(1 for r in logs if r.status >= 400)
+        fallback_count = sum(1 for r in logs if r.fallback_used)
+
+    error_rate = round(error_count / total_requests, 4) if total_requests else 0.0
+    fallback_rate = round(fallback_count / total_requests, 4) if total_requests else 0.0
+
+    req_col = func.count(UsageLog.id).label("requests")
+    cost_col = func.coalesce(func.sum(func.coalesce(UsageLog.cost_usd, 0)), 0).label(
+        "cost_usd"
+    )
+    tenant_agg_stmt = (
+        select(Tenant.id, Tenant.name, req_col, cost_col)
+        .join(UsageLog, UsageLog.tenant_id == Tenant.id)
+        .where(UsageLog.created_at >= cutoff)
+        .group_by(Tenant.id, Tenant.name)
+    )
+    tenant_rows = (await session.execute(tenant_agg_stmt)).all()
+    ranks = [
+        TenantUsageRank(
+            tenant_id=row.id,
+            tenant_name=row.name,
+            requests=int(row.requests),
+            cost_usd=round(float(row.cost_usd or 0.0), 6),
+        )
+        for row in tenant_rows
+    ]
+    top_by_cost = sorted(ranks, key=lambda r: (-r.cost_usd, -r.requests))[:10]
+    top_by_requests = sorted(ranks, key=lambda r: (-r.requests, -r.cost_usd))[:10]
+
+    return UsageSummaryResponse(
+        days=days,
+        total_requests=total_requests,
+        total_cost_usd=total_cost_usd,
+        p95_latency_ms=p95_latency_ms,
+        error_rate=error_rate,
+        fallback_rate=fallback_rate,
+        top_tenants_by_cost=top_by_cost,
+        top_tenants_by_requests=top_by_requests,
+    )

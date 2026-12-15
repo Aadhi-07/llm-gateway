@@ -9,7 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import settings
 from app.db import create_engine_and_session_factory
-from app.models import UsageLog
+from app.models import UsageLog, utcnow
+from app.pricing import calculate_cost
 
 logger = logging.getLogger("llm_gateway")
 
@@ -63,15 +64,26 @@ async def _write_usage_row(
     prompt_tokens: int | None,
     completion_tokens: int | None,
     total_tokens: int | None,
+    usage_source: str | None,
     stream: bool,
     fallback_used: bool,
 ) -> None:
-    """Persist one usage_logs row; log a WARNING and move on if the DB write fails."""
+    """Persist one usage_logs row with cost; log a WARNING if the DB write fails."""
     try:
         factory = _get_or_init_session_factory(app)
+        created_at = utcnow()
         async with factory() as session:
+            cost_usd, price_version = await calculate_cost(
+                session,
+                provider=provider,
+                model=model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                on_date=created_at.date(),
+            )
             session.add(
                 UsageLog(
+                    created_at=created_at,
                     request_id=request_id,
                     tenant_id=tenant_id,
                     api_key_id=api_key_id,
@@ -83,6 +95,9 @@ async def _write_usage_row(
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
                     total_tokens=total_tokens,
+                    usage_source=usage_source,
+                    cost_usd=cost_usd,
+                    price_version=price_version,
                     stream=stream,
                     fallback_used=fallback_used,
                 )
@@ -106,6 +121,7 @@ def schedule_usage_log(
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
     total_tokens: int | None = None,
+    usage_source: str | None = None,
     stream: bool,
     fallback_used: bool,
 ) -> None:
@@ -125,6 +141,7 @@ def schedule_usage_log(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
+            usage_source=usage_source,
             stream=stream,
             fallback_used=fallback_used,
         ),

@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -27,6 +27,7 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int | None = Field(default=None, gt=0)
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     stream: bool = False
+    stream_options: dict[str, Any] | None = None
 
 
 class ChatCompletionChoice(BaseModel):

@@ -456,6 +456,7 @@ async def test_admin_limits_override_reset_and_usage_rate_limited_count(
                 "rpm_limit": None,
                 "daily_request_quota": None,
                 "max_concurrent": None,
+                "monthly_budget_usd": None,
             }
 
             # Override RPM to 1 via PATCH -> takes effect immediately

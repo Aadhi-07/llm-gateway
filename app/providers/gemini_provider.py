@@ -103,6 +103,14 @@ class GeminiProvider(Provider):
         model = (request.model or "").strip()
         payload["model"] = model if model else self._default_model
         payload["stream"] = stream
+        if stream:
+            # Always request upstream usage on streams so the gateway can meter
+            # real tokens; main.py strips it again unless the client asked for it.
+            opts = dict(request.stream_options or {})
+            opts["include_usage"] = True
+            payload["stream_options"] = opts
+        else:
+            payload.pop("stream_options", None)
         return payload
 
     def _build_headers(self) -> dict[str, str]:

@@ -185,11 +185,13 @@ Protected by `Authorization: Bearer $ADMIN_API_KEY` (constant-time compare). If 
 | `POST /admin/tenants` | `{"name": "acme"}` | Create a tenant (`201`) |
 | `GET /admin/tenants` | — | List tenants with `active_key_count` |
 | `GET /admin/tenants/{id}` | — | Show tenant details, effective limits, and overrides |
-| `PATCH /admin/tenants/{id}/limits` | `{"rpm_limit": 60, "daily_request_quota": null}` | Set per-tenant limit overrides (`null` resets to defaults) |
+| `PATCH /admin/tenants/{id}/limits` | `{"rpm_limit": 60, "monthly_budget_usd": 25.0}` | Set per-tenant limits/budget (`null` resets to defaults) |
 | `POST /admin/tenants/{id}/keys` | `{"label": "prod"}` | Issue a key; returns full `key` once (`201`) |
 | `DELETE /admin/keys/{id}` | — | Revoke a key (`revoked_at`, idempotent) |
 | `POST /admin/tenants/{id}/disable` | — | Disable a tenant (`disabled_at`, idempotent) |
-| `GET /admin/tenants/{id}/usage` | `?days=7` (`1..90`) | Daily `request_count`, `error_count`, `rate_limited_count`, `avg_latency_ms`, `p95_latency_ms`, and token sums (nulls as `0`) |
+| `GET /admin/tenants/{id}/usage` | `?days=30` (`1..90`) | Daily requests, errors, `rate_limited_count`, tokens, `cost_usd`, and `estimated_count` |
+| `GET /admin/usage/summary` | `?days=7` (`1..90`) | Top tenants by cost and requests, `p95_latency_ms`, `error_rate`, `fallback_rate` |
+| `PUT /admin/prices` | `{"provider": "gemini", "model": "...", "input_per_million": 0.1, "output_per_million": 0.4}` | Create or update effective model pricing |
 
 ### Helper Script & Legacy Cutover
 
@@ -250,3 +252,13 @@ Rejections return `429` with `Retry-After` (seconds) and an OpenAI-style error b
 | `DEFAULT_DAILY_REQUEST_QUOTA` | `500` | Max accepted `/v1` requests per tenant per UTC day |
 | `DEFAULT_MAX_CONCURRENT` | `3` | Max simultaneous in-flight / streaming requests per tenant |
 | `RATE_LIMIT_FAIL_MODE` | `open` | Behavior on Redis outage/timeout (`open` or `closed`) |
+
+## Stage 2c: Token Metering & Cost Tracking
+
+### How Token Counts and Costs Are Computed
+
+- **OpenAI-compatible streams (`GeminiProvider`):** Always sends `stream_options: {"include_usage": true}` upstream so real token counts are captured from the final usage chunk, while stripping that usage chunk from the downstream client response unless the client itself requested `stream_options.include_usage`. (Verify real upstream behavior with `scripts/check_stream_usage.py`.)
+- **Ollama (`OllamaProvider`):** Maps `prompt_eval_count` and `eval_count` on both non-streaming responses and the final streaming NDJSON object (`done: true`).
+- **Estimate fallback (`usage_source = "estimated"`):** Whenever an upstream response omits token usage (or a stream drops before the final usage chunk), tokens are estimated as `ceil(chars / 4)` for both prompt messages and streamed completion characters without logging message contents. Estimated counts are approximate (~4 English chars/token) and flagged in `usage_logs.usage_source` and `estimated_count` so billing reviews can distinguish them from `"provider"` counts.
+- **Cost & price versioning:** At write time, `usage_logs.cost_usd` is computed as `(prompt_tokens * input_per_million + completion_tokens * output_per_million) / 1e6` from the `model_prices` row active on that UTC date, and `usage_logs.price_version` records the `model_prices.id`. Migration #3 seeds `0.00` placeholder rows—set real Gemini rates with `PUT /admin/prices`. Unpriced models leave `cost_usd` as `null` and log one `WARNING` per model per hour. Cost is kept internal and never exposed in response headers.
+- **Daily rollups & budget guardrail:** A background task updates today's `daily_usage` row every 5 minutes (use `scripts/rebuild_daily_usage.py` to rebuild any past UTC day). Optional `tenants.monthly_budget_usd` checks `daily_usage` plus today's `usage_logs` total and returns `429` (`code: "budget_exceeded"`) when reached (failing open with a `WARNING` if the lookup fails).

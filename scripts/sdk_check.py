@@ -7,7 +7,11 @@ Usage:
 
 import argparse
 import os
+from pathlib import Path
 import sys
+
+# Python puts scripts/ at sys.path[0], so add the repo root for `app` imports.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from openai import OpenAI
 

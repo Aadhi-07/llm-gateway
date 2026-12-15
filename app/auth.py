@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 import hashlib
 import hmac
 import logging
@@ -39,6 +40,7 @@ class AuthContext:
     rpm_limit: int | None = None
     daily_request_quota: int | None = None
     max_concurrent: int | None = None
+    monthly_budget_usd: Decimal | None = None
 
 
 def generate_api_key() -> tuple[str, str, str]:
@@ -174,6 +176,7 @@ async def require_api_key(
         rpm_limit=tenant.rpm_limit,
         daily_request_quota=tenant.daily_request_quota,
         max_concurrent=tenant.max_concurrent,
+        monthly_budget_usd=tenant.monthly_budget_usd,
     )
 
 
